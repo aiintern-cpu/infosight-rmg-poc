@@ -1,0 +1,48 @@
+# Fixed outreach templates — no AI free-writing.
+# Available placeholders:
+#   {candidate_first_name}, {candidate_name}, {req_id}, {role_title},
+#   {location}, {work_mode}, {notice_ceiling}, {skills_summary}
+
+initial:
+  subject: "Infosight Consulting Opportunity: {role_title} ({req_id})"
+  body: |
+    Hi {candidate_first_name},
+
+    Our RMG team at Infosight Consulting found your profile in our internal talent library and believes it could be a strong fit for an active opening:
+
+    - Requisition: {req_id}
+    - Role: {role_title}
+    - Location / Mode: {location} ({work_mode})
+    - Key Skills: {skills_summary}
+    - Target Notice Period: Up to {notice_ceiling} days
+
+    Please reply to this email if you are interested and share your current notice period and expected CTC.
+
+    To opt out of future recruiting emails from Infosight, reply with STOP or Unsubscribe.
+
+    Best regards,
+    Infosight RMG & Recruiting Agent
+
+followup_1:
+  subject: "Following up: {role_title} ({req_id}) at Infosight"
+  body: |
+    Hi {candidate_first_name},
+
+    Just checking in on our previous note regarding the {role_title} ({req_id}) role ({location}, {work_mode}).
+
+    If you would like to discuss details, simply reply with your availability and current notice period. Reply STOP to opt out.
+
+    Best regards,
+    Infosight RMG & Recruiting Agent
+
+followup_2:
+  subject: "Final follow-up: {role_title} ({req_id})"
+  body: |
+    Hi {candidate_first_name},
+
+    We are finalizing our shortlist for {role_title} ({req_id}). If you are still exploring opportunities, feel free to reply and we will connect right away.
+
+    Reply STOP at any time to unsubscribe from future outreach.
+
+    Best regards,
+    Infosight RMG & Recruiting Agent

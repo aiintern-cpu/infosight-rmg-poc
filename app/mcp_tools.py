@@ -1,0 +1,735 @@
+"""Custom Google Drive, Gmail & Guardrail tools wrapped as MCP tools.
+
+Automatically uses:
+- Live Google Drive API + Gmail API when `credentials.json`, `DRIVE_LIBRARY_ID`,
+  and `DRIVE_ROOT_ID` are configured.
+- Local mirrored Drive folders (`./local_drive/`) + simulated Gmail receipts
+  when credentials are not yet configured, so the full POC works immediately.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import zipfile
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree as ET
+
+import yaml
+
+from app.db import (
+    BASE_DIR,
+    get_candidate,
+    get_shortlist_status,
+    is_kill_switch_enabled,
+    is_opted_out,
+    utc_now,
+)
+
+# Optional FastMCP registration so this module can also be run as an MCP server
+try:
+    from fastmcp import FastMCP
+
+    mcp = FastMCP("infosight-rmg-tools")
+except Exception:  # pragma: no cover - optional runtime dependency
+    mcp = None  # type: ignore[assignment]
+
+GOOGLE_SCOPES = [
+    "https://www.googleapis.com/auth/drive",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.readonly",
+]
+
+SAMPLE_CVS: dict[str, str] = {
+    "Ananya_Rao_AI_Engineer_CV.txt": """Ananya Rao
+Email: ananya.rao@example.com
+Phone: +91-9845011101
+Location: Bengaluru (Hybrid)
+Experience: 7 years
+Notice Period: 30 days
+Summary: Senior AI Engineer specializing in Python, FastAPI, LangGraph, Gemini/LLM applications, RAG pipelines, Vector Databases, Docker, and GCP.
+Skills: Python, FastAPI, LangGraph, LLM, Gemini, RAG, PostgreSQL, Docker, GCP, Evaluation
+Highlights: Built enterprise document extraction and internal recruiting copilot using FastAPI and LangGraph reducing screening time by 60%.
+""",
+    "Karthik_Nair_GenAI_Engineer_CV.txt": """Karthik Nair
+Email: karthik.nair@example.com
+Phone: +91-9845011102
+Location: Bengaluru (Hybrid)
+Experience: 6 years
+Notice Period: 15 days
+Summary: Generative AI & Backend Engineer building production RAG systems, FastAPI microservices, and MCP tool integrations.
+Skills: Python, FastAPI, GenAI, RAG, LLM, MCP, SQLite, PostgreSQL, AWS, Docker
+Highlights: Shipped multi-agent workflow orchestration with human-in-the-loop approval gates and structured JSON outputs.
+""",
+    "Meera_Iyer_ML_LLM_CV.txt": """Meera Iyer
+Email: meera.iyer@example.com
+Phone: +91-9845011103
+Location: Bengaluru (Remote/Hybrid)
+Experience: 8 years
+Notice Period: 20 days
+Summary: Staff ML & AI Engineer focused on Gemini API, prompt evaluation, Python APIs, semantic search, and cloud deployment.
+Skills: Python, Gemini, LLM, RAG, FastAPI, LangGraph, PyTorch, GCP, Kubernetes, SQL
+Highlights: Designed structured scoring rubrics and automated reply classification pipelines in production.
+""",
+    "Rohan_Kulkarni_AI_Backend_CV.txt": """Rohan Kulkarni
+Email: rohan.kulkarni@example.com
+Phone: +91-9845011104
+Location: Bengaluru (Hybrid)
+Experience: 5 years
+Notice Period: 30 days
+Summary: Python AI Engineer experienced with FastAPI, LLM orchestration, Google Drive API integrations, and SQL databases.
+Skills: Python, FastAPI, LLM, RAG, Google Drive API, SQL, Docker, CI/CD, LangGraph
+Highlights: Built OAuth-backed Drive ingestion service processing thousands of PDF/DOCX documents daily.
+""",
+    # Exact duplicate of Ananya_Rao_AI_Engineer_CV.txt to verify SHA-256 cv_hash deduplication
+    "Ananya_Rao_DUPLICATE_Copy.txt": """Ananya Rao
+Email: ananya.rao@example.com
+Phone: +91-9845011101
+Location: Bengaluru (Hybrid)
+Experience: 7 years
+Notice Period: 30 days
+Summary: Senior AI Engineer specializing in Python, FastAPI, LangGraph, Gemini/LLM applications, RAG pipelines, Vector Databases, Docker, and GCP.
+Skills: Python, FastAPI, LangGraph, LLM, Gemini, RAG, PostgreSQL, Docker, GCP, Evaluation
+Highlights: Built enterprise document extraction and internal recruiting copilot using FastAPI and LangGraph reducing screening time by 60%.
+""",
+    # Edge case: Long notice period (90 days)
+    "Vikram_Desai_Long_Notice_CV.txt": """Vikram Desai
+Email: vikram.desai@example.com
+Phone: +91-9845011105
+Location: Bengaluru (Hybrid)
+Experience: 9 years
+Notice Period: 90 days
+Summary: Lead AI Architect working on Python, FastAPI, LLM platforms, RAG, and LangGraph agents.
+Skills: Python, FastAPI, LLM, RAG, LangGraph, GCP, Kubernetes, PostgreSQL
+Highlights: Led 12-person ML platform team; currently serving a 90-day non-negotiable notice period.
+""",
+    # Edge case: Wrong location (Onsite Mumbai)
+    "Priya_Sharma_Mumbai_Onsite_CV.txt": """Priya Sharma
+Email: priya.sharma@example.com
+Phone: +91-9845011106
+Location: Mumbai (Onsite)
+Experience: 6 years
+Notice Period: 30 days
+Summary: AI Engineer with strong Python, FastAPI, and RAG experience based in Mumbai; open to Mumbai onsite roles only.
+Skills: Python, FastAPI, RAG, LLM, SQL, Docker
+Highlights: Built customer support assistant for BFSI client in Mumbai. Cannot relocate to Bengaluru.
+""",
+}
+
+
+def _mcp_tool(fn):
+    if mcp is not None:
+        mcp.tool()(fn)
+    return fn
+
+
+def get_local_drive_root() -> Path:
+    raw = os.getenv("LOCAL_DRIVE_ROOT", "local_drive")
+    path = Path(raw)
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def get_credentials_path() -> Path:
+    raw = os.getenv("GOOGLE_CREDENTIALS_PATH", "credentials.json")
+    path = Path(raw)
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+def get_token_path() -> Path:
+    raw = os.getenv("GOOGLE_TOKEN_PATH", "token.json")
+    path = Path(raw)
+    return path if path.is_absolute() else BASE_DIR / path
+
+
+def _has_google_credentials_json() -> bool:
+    return bool(os.getenv("GOOGLE_CREDENTIALS_JSON", "").strip()) or get_credentials_path().exists()
+
+
+def _has_google_token_json() -> bool:
+    return bool(os.getenv("GOOGLE_TOKEN_JSON", "").strip()) or get_token_path().exists()
+
+
+def is_live_drive_configured() -> bool:
+    return (
+        (_has_google_credentials_json() or _has_google_token_json())
+        and bool(os.getenv("DRIVE_LIBRARY_ID", "").strip())
+        and bool(os.getenv("DRIVE_ROOT_ID", "").strip())
+    )
+
+
+def is_live_gmail_configured() -> bool:
+    return _has_google_credentials_json() or _has_google_token_json()
+
+
+def _load_json_env(var_name: str) -> dict[str, Any] | None:
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Also support base64-encoded JSON strings for easier cloud env pasting
+        decoded = base64.b64decode(raw).decode("utf-8")
+        return json.loads(decoded)
+
+
+def _get_google_creds():
+    from google.auth.transport.requests import Request
+    from google.oauth2.credentials import Credentials
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    creds = None
+    using_env_token = False
+
+    token_env = _load_json_env("GOOGLE_TOKEN_JSON")
+    token_path = get_token_path()
+    if token_env:
+        creds = Credentials.from_authorized_user_info(token_env, GOOGLE_SCOPES)
+        using_env_token = True
+    elif token_path.exists():
+        creds = Credentials.from_authorized_user_file(str(token_path), GOOGLE_SCOPES)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            if not using_env_token:
+                token_path.write_text(creds.to_json(), encoding="utf-8")
+        else:
+            creds_env = _load_json_env("GOOGLE_CREDENTIALS_JSON")
+            if creds_env and not get_credentials_path().exists():
+                raise RuntimeError(
+                    "GOOGLE_TOKEN_JSON is missing or lacks a refresh_token. "
+                    "Generate token.json locally once, then paste its JSON into GOOGLE_TOKEN_JSON on Render."
+                )
+            flow = InstalledAppFlow.from_client_secrets_file(
+                str(get_credentials_path()), GOOGLE_SCOPES
+            )
+            creds = flow.run_local_server(port=0)
+            token_path.write_text(creds.to_json(), encoding="utf-8")
+    return creds
+
+
+def _get_drive_service():
+    from googleapiclient.discovery import build
+
+    return build("drive", "v3", credentials=_get_google_creds())
+
+
+def _get_gmail_service():
+    from googleapiclient.discovery import build
+
+    return build("gmail", "v1", credentials=_get_google_creds())
+
+
+def ensure_local_library_seeded() -> Path:
+    """Create local mirrored Drive roots and seed sample CVs if empty."""
+    root = get_local_drive_root()
+    lib = root / "00_Internal_CV_Library"
+    shortlists = root / "03_Shortlists_By_Req"
+    lib.mkdir(parents=True, exist_ok=True)
+    shortlists.mkdir(parents=True, exist_ok=True)
+
+    existing = [p for p in lib.iterdir() if p.is_file() and not p.name.startswith(".")]
+    if not existing:
+        for filename, content in SAMPLE_CVS.items():
+            (lib / filename).write_text(content, encoding="utf-8")
+    return lib
+
+
+def compute_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def extract_text_from_bytes(filename: str, data: bytes) -> str:
+    """Extract readable text from PDF, DOCX, or TXT bytes with stdlib fallbacks."""
+    suffix = Path(filename).suffix.lower()
+
+    if suffix == ".pdf":
+        try:
+            from pypdf import PdfReader  # type: ignore[import-not-found]
+
+            reader = PdfReader(io.BytesIO(data))
+            return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        except Exception:
+            # Fallback: extract printable ASCII strings if pypdf is unavailable
+            decoded = data.decode("latin-1", errors="ignore")
+            chunks = re.findall(r"[A-Za-z0-9@._+:/(),\-\n ]{6,}", decoded)
+            return "\n".join(chunks).strip()
+
+    if suffix == ".docx":
+        try:
+            from docx import Document  # type: ignore[import-not-found]
+
+            doc = Document(io.BytesIO(data))
+            return "\n".join(p.text for p in doc.paragraphs).strip()
+        except Exception:
+            # Pure-stdlib DOCX XML extraction
+            try:
+                with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                    xml_bytes = zf.read("word/document.xml")
+                root = ET.fromstring(xml_bytes)
+                texts = [el.text for el in root.iter() if el.tag.endswith("}t") and el.text]
+                return " ".join(texts).strip()
+            except Exception:
+                return data.decode("utf-8", errors="ignore").strip()
+
+    return data.decode("utf-8", errors="ignore").strip()
+
+
+def _create_drive_folder(service: Any, name: str, parent_id: str) -> dict[str, str]:
+    metadata = {
+        "name": name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = service.files().create(body=metadata, fields="id, name, webViewLink").execute()
+    return {
+        "id": folder["id"],
+        "url": folder.get("webViewLink", f"https://drive.google.com/drive/folders/{folder['id']}"),
+    }
+
+
+@_mcp_tool
+def provision_req_folders(req_id: str) -> dict[str, str]:
+    """Create REQ folder inside 03_Shortlists_By_Req plus 01_CVs, 02_Parsed_Profiles, 03_Outreach_Logs."""
+    if is_live_drive_configured():
+        service = _get_drive_service()
+        root_id = os.getenv("DRIVE_ROOT_ID", "").strip()
+        req_folder = _create_drive_folder(service, req_id, root_id)
+        cvs = _create_drive_folder(service, "01_CVs", req_folder["id"])
+        profiles = _create_drive_folder(service, "02_Parsed_Profiles", req_folder["id"])
+        logs = _create_drive_folder(service, "03_Outreach_Logs", req_folder["id"])
+        return {
+            "mode": "google_drive",
+            "req_folder_id": req_folder["id"],
+            "req_folder_url": req_folder["url"],
+            "cvs_folder_id": cvs["id"],
+            "cvs_folder_url": cvs["url"],
+            "profiles_folder_id": profiles["id"],
+            "profiles_folder_url": profiles["url"],
+            "logs_folder_id": logs["id"],
+            "logs_folder_url": logs["url"],
+        }
+
+    # Local mirrored Drive mode
+    ensure_local_library_seeded()
+    root = get_local_drive_root()
+    req_dir = root / "03_Shortlists_By_Req" / req_id
+    cvs_dir = req_dir / "01_CVs"
+    profiles_dir = req_dir / "02_Parsed_Profiles"
+    logs_dir = req_dir / "03_Outreach_Logs"
+    for d in (cvs_dir, profiles_dir, logs_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "mode": "local_mirror",
+        "req_folder_id": f"local:03_Shortlists_By_Req/{req_id}",
+        "req_folder_url": f"/api/drive/browse?path=03_Shortlists_By_Req/{req_id}",
+        "cvs_folder_id": f"local:03_Shortlists_By_Req/{req_id}/01_CVs",
+        "cvs_folder_url": f"/api/drive/browse?path=03_Shortlists_By_Req/{req_id}/01_CVs",
+        "profiles_folder_id": f"local:03_Shortlists_By_Req/{req_id}/02_Parsed_Profiles",
+        "profiles_folder_url": f"/api/drive/browse?path=03_Shortlists_By_Req/{req_id}/02_Parsed_Profiles",
+        "logs_folder_id": f"local:03_Shortlists_By_Req/{req_id}/03_Outreach_Logs",
+        "logs_folder_url": f"/api/drive/browse?path=03_Shortlists_By_Req/{req_id}/03_Outreach_Logs",
+    }
+
+
+@_mcp_tool
+def list_and_download_cvs(library_folder_id: str | None = None) -> list[dict[str, Any]]:
+    """List PDF/DOCX/TXT resumes in 00_Internal_CV_Library, extract text, and compute SHA-256 cv_hash."""
+    results: list[dict[str, Any]] = []
+    allowed_ext = {".pdf", ".docx", ".txt", ".md"}
+
+    if is_live_drive_configured():
+        from googleapiclient.http import MediaIoBaseDownload
+
+        service = _get_drive_service()
+        folder_id = (library_folder_id or os.getenv("DRIVE_LIBRARY_ID", "")).strip()
+        query = f"'{folder_id}' in parents and trashed = false"
+        response = (
+            service.files()
+            .list(q=query, pageSize=100, fields="files(id, name, mimeType, webViewLink)")
+            .execute()
+        )
+        for item in response.get("files", []):
+            name = item["name"]
+            mime_type = item.get("mimeType", "")
+            is_gdoc = mime_type == "application/vnd.google-apps.document"
+            if not is_gdoc and Path(name).suffix.lower() not in allowed_ext:
+                continue
+            buf = io.BytesIO()
+            if is_gdoc:
+                request = service.files().export_media(fileId=item["id"], mimeType="text/plain")
+            else:
+                request = service.files().get_media(fileId=item["id"])
+            downloader = MediaIoBaseDownload(buf, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            raw_bytes = buf.getvalue()
+            extracted = (
+                raw_bytes.decode("utf-8", errors="ignore").strip()
+                if is_gdoc
+                else extract_text_from_bytes(name, raw_bytes)
+            )
+            results.append(
+                {
+                    "file_id": item["id"],
+                    "filename": name,
+                    "cv_hash": compute_sha256(raw_bytes),
+                    "text": extracted,
+                    "web_url": item.get("webViewLink", ""),
+                }
+            )
+        return results
+
+    # Local mirrored Drive mode
+    lib_dir = ensure_local_library_seeded()
+    for path in sorted(lib_dir.iterdir()):
+        if not path.is_file() or path.name.startswith("."):
+            continue
+        if path.suffix.lower() not in allowed_ext:
+            continue
+        raw_bytes = path.read_bytes()
+        rel = f"00_Internal_CV_Library/{path.name}"
+        results.append(
+            {
+                "file_id": f"local:{rel}",
+                "filename": path.name,
+                "cv_hash": compute_sha256(raw_bytes),
+                "text": extract_text_from_bytes(path.name, raw_bytes),
+                "web_url": f"/local-drive/{rel}",
+            }
+        )
+    return results
+
+
+@_mcp_tool
+def copy_cv_to_shortlist(file_id: str, target_01_cvs_id: str, filename: str | None = None) -> dict[str, str]:
+    """Copy a matched CV into the requirement's 01_CVs/ folder."""
+    if is_live_drive_configured() and not file_id.startswith("local:"):
+        service = _get_drive_service()
+        body: dict[str, Any] = {"parents": [target_01_cvs_id]}
+        if filename:
+            body["name"] = filename
+        copied = service.files().copy(fileId=file_id, body=body, fields="id, name, webViewLink").execute()
+        return {
+            "id": copied["id"],
+            "url": copied.get("webViewLink", f"https://drive.google.com/file/d/{copied['id']}/view"),
+        }
+
+    root = get_local_drive_root()
+    src_rel = file_id.removeprefix("local:")
+    dst_rel_dir = target_01_cvs_id.removeprefix("local:")
+    src = root / src_rel
+    dst_dir = root / dst_rel_dir
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_name = filename or src.name
+    dst = dst_dir / dst_name
+    if src.exists():
+        shutil.copy2(src, dst)
+    rel_url = f"/local-drive/{dst_rel_dir}/{dst_name}"
+    return {"id": f"local:{dst_rel_dir}/{dst_name}", "url": rel_url}
+
+
+@_mcp_tool
+def upload_json_to_drive(folder_id: str, filename: str, data: dict[str, Any]) -> dict[str, str]:
+    """Upload a JSON artifact to 02_Parsed_Profiles/ or 03_Outreach_Logs/."""
+    payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+
+    if is_live_drive_configured() and not folder_id.startswith("local:"):
+        from googleapiclient.http import MediaIoBaseUpload
+
+        service = _get_drive_service()
+        metadata = {"name": filename, "parents": [folder_id]}
+        media = MediaIoBaseUpload(io.BytesIO(payload), mimetype="application/json", resumable=False)
+        uploaded = service.files().create(
+            body=metadata, media_body=media, fields="id, name, webViewLink"
+        ).execute()
+        return {
+            "id": uploaded["id"],
+            "url": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"),
+        }
+
+    root = get_local_drive_root()
+    rel_dir = folder_id.removeprefix("local:")
+    target_dir = root / rel_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / filename
+    target.write_bytes(payload)
+    return {"id": f"local:{rel_dir}/{filename}", "url": f"/local-drive/{rel_dir}/{filename}"}
+
+
+@_mcp_tool
+def check_guardrails(req_id: str, candidate_id: str) -> dict[str, Any]:
+    """Enforce kill-switch, global opt-out suppression, stop-on-reply, and touch_count < 3."""
+    if is_kill_switch_enabled():
+        return {"allowed": False, "reason": "Global Kill-Switch (Pause All) is ON."}
+
+    cand = get_candidate(candidate_id)
+    if not cand:
+        return {"allowed": False, "reason": f"Candidate {candidate_id} not found."}
+
+    if is_opted_out(cand["email_norm"]):
+        return {
+            "allowed": False,
+            "reason": f"Candidate {cand['email_norm']} is in global opt_outs suppression list.",
+        }
+
+    sl = get_shortlist_status(req_id, candidate_id)
+    if not sl:
+        return {"allowed": False, "reason": f"Shortlist row not found for {req_id}/{candidate_id}."}
+
+    if sl["review_status"] in {"REPLIED", "OPTED_OUT", "REJECTED", "STOPPED"}:
+        return {
+            "allowed": False,
+            "reason": f"Blocked by status '{sl['review_status']}' (stop-on-reply / opt-out / rejected).",
+        }
+
+    if sl["review_status"] not in {"APPROVED", "INITIAL_SENT", "FOLLOWUP_1_SENT"}:
+        return {
+            "allowed": False,
+            "reason": f"Human approval required before sending (current status: {sl['review_status']}).",
+        }
+
+    if int(sl["touch_count"]) >= 3:
+        return {"allowed": False, "reason": "Touch limit reached (touch_count >= 3)."}
+
+    return {"allowed": True, "reason": "OK"}
+
+
+def load_email_templates() -> dict[str, dict[str, str]]:
+    template_path = BASE_DIR / "app" / "templates" / "email.yaml"
+    with template_path.open("r", encoding="utf-8") as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def render_email_template(
+    template_key: str,
+    candidate_name: str,
+    req_row: dict[str, Any],
+) -> dict[str, str]:
+    templates = load_email_templates()
+    tpl = templates.get(template_key) or templates["initial"]
+    skills = req_row.get("must_have_skills", [])
+    if isinstance(skills, str):
+        try:
+            skills = json.loads(skills)
+        except json.JSONDecodeError:
+            skills = [skills]
+    ctx = {
+        "candidate_name": candidate_name,
+        "candidate_first_name": candidate_name.split()[0] if candidate_name else "there",
+        "req_id": req_row["req_id"],
+        "role_title": req_row["role_title"],
+        "location": req_row["location"],
+        "work_mode": req_row.get("work_mode", "Hybrid"),
+        "notice_ceiling": req_row.get("notice_ceiling", 30),
+        "skills_summary": ", ".join(skills) if skills else "relevant experience",
+    }
+    return {
+        "subject": tpl["subject"].format(**ctx),
+        "body": tpl["body"].format(**ctx),
+    }
+
+
+@_mcp_tool
+def send_gmail_message(
+    to_email: str,
+    subject: str,
+    body: str,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Send an approved email via Gmail API, or simulate a receipt in local POC mode."""
+    if is_live_gmail_configured():
+        service = _get_gmail_service()
+        msg = EmailMessage()
+        msg["To"] = to_email
+        msg["Subject"] = subject
+        msg.set_content(body)
+        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("utf-8")
+        payload: dict[str, Any] = {"raw": raw}
+        if thread_id:
+            payload["threadId"] = thread_id
+        sent = service.users().messages().send(userId="me", body=payload).execute()
+        return {
+            "mode": "gmail_api",
+            "message_id": sent["id"],
+            "thread_id": sent.get("threadId", thread_id or sent["id"]),
+            "to": to_email,
+            "subject": subject,
+            "sent_at": utc_now(),
+        }
+
+    # Simulated Gmail receipt in local POC mode
+    digest = compute_sha256(f"{to_email}|{subject}|{utc_now()}".encode("utf-8"))[:12]
+    return {
+        "mode": "simulated_gmail",
+        "message_id": f"sim-msg-{digest}",
+        "thread_id": thread_id or f"sim-thr-{digest}",
+        "to": to_email,
+        "subject": subject,
+        "body_preview": body[:240],
+        "sent_at": utc_now(),
+    }
+
+
+@_mcp_tool
+def upload_bytes_to_drive(
+    folder_id: str,
+    filename: str,
+    data: bytes,
+    mime_type: str = "application/pdf",
+) -> dict[str, str]:
+    """Upload binary bytes (e.g., PDF/DOCX reply attachment) to Drive or local mirror."""
+    if is_live_drive_configured() and not folder_id.startswith("local:"):
+        from googleapiclient.http import MediaIoBaseUpload
+
+        service = _get_drive_service()
+        metadata = {"name": filename, "parents": [folder_id]}
+        media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
+        uploaded = service.files().create(
+            body=metadata, media_body=media, fields="id, name, webViewLink"
+        ).execute()
+        return {
+            "id": uploaded["id"],
+            "url": uploaded.get("webViewLink", f"https://drive.google.com/file/d/{uploaded['id']}/view"),
+        }
+
+    root = get_local_drive_root()
+    rel_dir = folder_id.removeprefix("local:")
+    target_dir = root / rel_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / filename
+    target.write_bytes(data)
+    return {"id": f"local:{rel_dir}/{filename}", "url": f"/local-drive/{rel_dir}/{filename}"}
+
+
+def _strip_quoted_reply(text: str) -> str:
+    """Keep only the candidate's fresh reply, removing quoted outreach template text."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if re.match(r"^On .+ wrote:\s*$", stripped, re.IGNORECASE):
+            break
+        if stripped.startswith("-----Original Message-----"):
+            break
+        if stripped.startswith(">"):
+            continue
+        lines.append(line)
+    cleaned = "\n".join(lines).strip()
+    return cleaned if cleaned else text.strip()
+
+
+def _extract_gmail_parts(
+    service: Any,
+    message_id: str,
+    payload: dict[str, Any],
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Recursively extract (plain_text, html_text, attachment_dicts) from a Gmail payload."""
+    plain_chunks: list[str] = []
+    html_chunks: list[str] = []
+    attachments: list[dict[str, Any]] = []
+
+    def _walk(part: dict[str, Any]) -> None:
+        mime = part.get("mimeType", "")
+        filename = part.get("filename") or ""
+        body = part.get("body") or {}
+
+        if filename and Path(filename).suffix.lower() in {".pdf", ".docx", ".txt"}:
+            att_id = body.get("attachmentId")
+            raw_b64 = body.get("data")
+            raw_bytes = b""
+            if raw_b64:
+                raw_bytes = base64.urlsafe_b64decode(raw_b64 + "==")
+            elif att_id:
+                att = (
+                    service.users()
+                    .messages()
+                    .attachments()
+                    .get(userId="me", messageId=message_id, id=att_id)
+                    .execute()
+                )
+                att_data = att.get("data", "")
+                if att_data:
+                    raw_bytes = base64.urlsafe_b64decode(att_data + "==")
+            if raw_bytes:
+                attachments.append(
+                    {
+                        "filename": filename,
+                        "mime_type": mime or "application/octet-stream",
+                        "data": raw_bytes,
+                    }
+                )
+        elif mime == "text/plain" and body.get("data"):
+            plain_chunks.append(base64.urlsafe_b64decode(body["data"] + "==").decode("utf-8", errors="ignore"))
+        elif mime == "text/html" and body.get("data"):
+            html_chunks.append(base64.urlsafe_b64decode(body["data"] + "==").decode("utf-8", errors="ignore"))
+
+        for child in part.get("parts") or []:
+            _walk(child)
+
+    _walk(payload)
+    return "\n".join(plain_chunks).strip(), "\n".join(html_chunks).strip(), attachments
+
+
+@_mcp_tool
+def fetch_thread_replies(
+    thread_ids: list[str],
+    processed_ids: set[str],
+) -> list[dict[str, Any]]:
+    """Fetch new inbound Gmail messages for tracked thread_ids, including PDF/DOCX attachments."""
+    if not is_live_gmail_configured() or not thread_ids:
+        return []
+
+    service = _get_gmail_service()
+    found: list[dict[str, Any]] = []
+
+    for thread_id in thread_ids:
+        if not thread_id or thread_id.startswith("sim-thr-"):
+            continue
+        try:
+            thread = service.users().threads().get(userId="me", id=thread_id, format="full").execute()
+        except Exception as exc:
+            print(f"[mcp_tools] Failed to fetch Gmail thread {thread_id}: {exc}")
+            continue
+
+        for idx, msg in enumerate(thread.get("messages", [])):
+            # First message in a thread is always our outbound initial outreach
+            if idx == 0:
+                continue
+            msg_id = msg.get("id", "")
+            if not msg_id or msg_id in processed_ids:
+                continue
+
+            headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+            plain_text, html_text, attachments = _extract_gmail_parts(
+                service, msg_id, msg.get("payload", {})
+            )
+            raw_body = plain_text
+            if not raw_body and html_text:
+                raw_body = re.sub(r"<[^>]+>", " ", html_text)
+                raw_body = re.sub(r"\s+", " ", raw_body).strip()
+            clean_body = _strip_quoted_reply(raw_body)
+
+            found.append(
+                {
+                    "message_id": msg_id,
+                    "thread_id": thread_id,
+                    "from_header": headers.get("from", ""),
+                    "subject": headers.get("subject", ""),
+                    "body": clean_body,
+                    "attachments": attachments,
+                }
+            )
+    return found
