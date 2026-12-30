@@ -733,3 +733,211 @@ def fetch_thread_replies(
                 }
             )
     return found
+
+
+# --- Google Sheets / Excel Candidate Database MCP Tools ---
+
+
+def _get_sheets_service():
+    from googleapiclient.discovery import build
+
+    return build("sheets", "v4", credentials=_get_google_creds())
+
+
+def _col_index_to_letter(idx: int) -> str:
+    """Convert 0-based column index to A1 column letter (0->A, 25->Z, 26->AA)."""
+    letters = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _normalize_sheet_row(row_index: int, header_map: dict[str, str]) -> dict[str, Any]:
+    def _pick(*keys: str) -> str:
+        for k in keys:
+            for hk, hv in header_map.items():
+                if hk.strip().lower() == k.lower() and str(hv).strip():
+                    return str(hv).strip()
+        return ""
+
+    name = _pick("name", "candidate name", "full name")
+    email = _pick("email", "email id", "email address").lower()
+    phone = re.sub(r"[^\d+]", "", _pick("phone", "mobile", "contact", "phone number"))
+    raw_skills = _pick("skills", "primary skills", "key skills", "tech stack")
+    skills = [s.strip() for s in re.split(r"[,;|/]", raw_skills) if s.strip()]
+
+    exp_str = _pick("experience", "experience years", "years exp", "exp")
+    exp_match = re.search(r"\d+(?:\.\d+)?", exp_str)
+    years_exp = float(exp_match.group(0)) if exp_match else 0.0
+
+    notice_str = _pick("notice period", "notice", "notice days")
+    if "immediate" in notice_str.lower():
+        notice_days = 0
+    else:
+        nm = re.search(r"\d{1,3}", notice_str)
+        notice_days = int(nm.group(0)) if nm else 30
+
+    location = _pick("location", "city", "current location") or "Unknown"
+    cv_link = _pick("cv link", "resume link", "cv url", "drive link")
+    last_contacted = _pick("last contacted", "last contact")
+    stage = _pick("stage", "status")
+
+    cv_hash = compute_sha256(f"sheet:{email or name.lower()}".encode("utf-8"))
+    return {
+        "row_index": row_index,  # 1-indexed spreadsheet row (row 1 = headers)
+        "name": name or "Unknown Candidate",
+        "email_norm": email,
+        "phone_e164": phone,
+        "skills": skills,
+        "years_exp": years_exp,
+        "notice_days": notice_days,
+        "location": location,
+        "cv_link": cv_link,
+        "last_contacted": last_contacted,
+        "stage": stage,
+        "cv_hash": cv_hash,
+    }
+
+
+def _get_local_sheet_path() -> Path:
+    return get_local_drive_root() / "candidate_sheet.csv"
+
+
+@_mcp_tool
+def read_candidate_sheet(
+    sheet_id: str | None = None,
+    tab_name: str | None = None,
+) -> dict[str, Any]:
+    """Read all candidate rows from a Google Sheet (or local CSV mirror fallback)."""
+    import csv
+
+    sid = (sheet_id or os.getenv("CANDIDATE_SHEET_ID", "")).strip()
+    tab = (tab_name or os.getenv("CANDIDATE_SHEET_TAB", "Candidates")).strip()
+
+    if sid and not sid.startswith("local:") and is_live_drive_configured():
+        service = _get_sheets_service()
+        rng = f"'{tab}'!A1:Z1000"
+        try:
+            resp = service.spreadsheets().values().get(spreadsheetId=sid, range=rng).execute()
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to read Google Sheet '{sid}' tab '{tab}'. "
+                "Make sure Google Sheets API is enabled in Google Cloud Console, the sheet is shared "
+                f"with your Google account, and OAuth token includes spreadsheets scope. Details: {exc}"
+            ) from exc
+        values = resp.get("values", [])
+        if not values:
+            return {"mode": "google_sheets", "sheet_id": sid, "tab_name": tab, "rows": []}
+        headers = [str(h).strip() for h in values[0]]
+        parsed_rows = []
+        for idx, row_vals in enumerate(values[1:], start=2):
+            row_map = {
+                headers[i]: (str(row_vals[i]).strip() if i < len(row_vals) else "")
+                for i in range(len(headers))
+                if headers[i]
+            }
+            if any(row_map.values()):
+                parsed_rows.append(_normalize_sheet_row(idx, row_map))
+        return {"mode": "google_sheets", "sheet_id": sid, "tab_name": tab, "rows": parsed_rows}
+
+    # Local CSV mirror fallback (for offline testing / pre-OAuth POC)
+    csv_path = _get_local_sheet_path()
+    if not csv_path.exists():
+        return {"mode": "local_csv", "sheet_id": "local:candidate_sheet.csv", "tab_name": tab, "rows": []}
+
+    parsed_rows = []
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        for idx, row_map in enumerate(reader, start=2):
+            if any(str(v or "").strip() for v in row_map.values()):
+                parsed_rows.append(_normalize_sheet_row(idx, {k: str(v or "") for k, v in row_map.items()}))
+    return {"mode": "local_csv", "sheet_id": "local:candidate_sheet.csv", "tab_name": tab, "rows": parsed_rows}
+
+
+@_mcp_tool
+def write_back_to_sheet(
+    sheet_id: str | None,
+    row_index: int,
+    updates: dict[str, Any],
+    tab_name: str | None = None,
+) -> dict[str, Any]:
+    """Write updated Stage, Match %, Last Reply Intent, REQ ID, etc. back to a candidate row."""
+    import csv
+
+    sid = (sheet_id or os.getenv("CANDIDATE_SHEET_ID", "")).strip()
+    tab = (tab_name or os.getenv("CANDIDATE_SHEET_TAB", "Candidates")).strip()
+    if row_index < 2 or not updates:
+        return {"updated": False, "reason": "Invalid row_index or empty updates."}
+
+    if sid and not sid.startswith("local:") and is_live_drive_configured():
+        service = _get_sheets_service()
+        hdr_resp = (
+            service.spreadsheets().values().get(spreadsheetId=sid, range=f"'{tab}'!A1:Z1").execute()
+        )
+        headers = [str(h).strip() for h in (hdr_resp.get("values") or [[]])[0]]
+        lower_to_col = {h.lower(): i for i, h in enumerate(headers)}
+        batch_data = []
+
+        for col_name, value in updates.items():
+            key = col_name.strip().lower()
+            if key in lower_to_col:
+                col_idx = lower_to_col[key]
+            else:
+                col_idx = len(headers)
+                headers.append(col_name.strip())
+                lower_to_col[key] = col_idx
+                batch_data.append(
+                    {
+                        "range": f"'{tab}'!{_col_index_to_letter(col_idx)}1",
+                        "values": [[col_name.strip()]],
+                    }
+                )
+            batch_data.append(
+                {
+                    "range": f"'{tab}'!{_col_index_to_letter(col_idx)}{row_index}",
+                    "values": [[str(value)]],
+                }
+            )
+
+        service.spreadsheets().values().batchUpdate(
+            spreadsheetId=sid,
+            body={"valueInputOption": "USER_ENTERED", "data": batch_data},
+        ).execute()
+        return {"updated": True, "mode": "google_sheets", "row_index": row_index, "fields": list(updates.keys())}
+
+    # Local CSV mirror write-back
+    csv_path = _get_local_sheet_path()
+    if not csv_path.exists():
+        return {"updated": False, "reason": "Local candidate_sheet.csv not found."}
+
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    if not rows:
+        return {"updated": False, "reason": "Empty CSV."}
+
+    headers = rows[0]
+    lower_to_col = {h.strip().lower(): i for i, h in enumerate(headers)}
+    target_idx = row_index - 1
+    while len(rows) <= target_idx:
+        rows.append([""] * len(headers))
+
+    for col_name, value in updates.items():
+        key = col_name.strip().lower()
+        if key in lower_to_col:
+            cidx = lower_to_col[key]
+        else:
+            cidx = len(headers)
+            headers.append(col_name.strip())
+            lower_to_col[key] = cidx
+            for r in rows[1:]:
+                r.append("")
+        while len(rows[target_idx]) <= cidx:
+            rows[target_idx].append("")
+        rows[target_idx][cidx] = str(value)
+
+    with csv_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerows(rows)
+    return {"updated": True, "mode": "local_csv", "row_index": row_index, "fields": list(updates.keys())}

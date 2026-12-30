@@ -22,7 +22,9 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 from app.agent import (  # noqa: E402
     classify_reply,
+    generate_autonomous_reply,
     is_gemini_configured,
+    parse_and_score_cv,
     run_intake_pipeline,
 )
 from app.db import (  # noqa: E402
@@ -40,13 +42,17 @@ from app.db import (  # noqa: E402
     get_shortlist_joined,
     init_db,
     insert_requirement,
+    is_auto_reply_enabled,
     is_kill_switch_enabled,
     list_all_resumes,
     list_audit_logs,
+    list_conversation_turns,
     list_requirements_with_counts,
     log_audit,
+    log_conversation_turn,
     mark_message_processed,
     next_req_id,
+    set_auto_reply_enabled,
     set_drive_sync_status,
     set_system_flag,
     update_requirement,
@@ -64,10 +70,12 @@ from app.mcp_tools import (  # noqa: E402
     is_live_gmail_configured,
     list_and_download_cvs,
     provision_req_folders,
+    read_candidate_sheet,
     render_email_template,
     send_gmail_message,
     upload_bytes_to_drive,
     upload_json_to_drive,
+    write_back_to_sheet,
 )
 
 POLL_STATE: dict[str, str | int | None] = {
@@ -205,6 +213,38 @@ class KillSwitchBody(BaseModel):
     actor: str = "RMG Lead"
 
 
+class AutoReplyBody(BaseModel):
+    enabled: bool
+    actor: str = "RMG Lead"
+
+
+class SheetSyncBody(BaseModel):
+    sheet_id: str | None = None
+    tab_name: str | None = None
+    req_id: str | None = None
+    actor: str = "RMG Lead"
+
+
+def _get_max_ai_reply_turns() -> int:
+    try:
+        return max(0, min(5, int(os.getenv("MAX_AI_REPLY_TURNS", "2"))))
+    except ValueError:
+        return 2
+
+
+def _best_effort_sheet_writeback(item: dict, updates: dict) -> None:
+    parsed = item.get("parsed_json") if isinstance(item.get("parsed_json"), dict) else {}
+    row_index = parsed.get("sheet_row_index")
+    sheet_id = parsed.get("sheet_id") or os.getenv("CANDIDATE_SHEET_ID", "").strip()
+    tab_name = parsed.get("sheet_tab") or os.getenv("CANDIDATE_SHEET_TAB", "Candidates").strip()
+    if not row_index:
+        return
+    try:
+        write_back_to_sheet(sheet_id, int(row_index), updates, tab_name=tab_name)
+    except Exception as exc:
+        print(f"[sheets] Warning: write-back skipped for row {row_index}: {exc}")
+
+
 def _require_shortlist(shortlist_id: int) -> dict:
     item = get_shortlist_joined(shortlist_id)
     if not item:
@@ -240,6 +280,9 @@ def system_status():
         "last_poll_at": POLL_STATE["last_poll_at"],
         "last_poll_summary": POLL_STATE["last_poll_summary"],
         "drive_sync": get_drive_sync_status(),
+        "auto_reply_enabled": is_auto_reply_enabled(),
+        "max_ai_reply_turns": _get_max_ai_reply_turns(),
+        "candidate_sheet_configured": bool(os.getenv("CANDIDATE_SHEET_ID", "").strip()),
         "demo_auth_enabled": bool(os.getenv("DEMO_PASS", "")),
         "counts": get_dashboard_counts(),
     }
@@ -543,6 +586,24 @@ def send_outreach(body: SendOutreachBody):
         ),
         req_id=req_id,
     )
+    log_conversation_turn(
+        shortlist_id=body.shortlist_id,
+        req_id=req_id,
+        candidate_id=cand_id,
+        direction="outbound",
+        sender="Infosight RMG Agent",
+        body=email_body,
+        auto_generated=False,
+    )
+    _best_effort_sheet_writeback(
+        item,
+        {
+            "Stage": new_status,
+            "Match %": item.get("match_score", ""),
+            "REQ ID": req_id,
+            "Last Contacted": utc_now(),
+        },
+    )
     return {
         "shortlist_id": body.shortlist_id,
         "review_status": new_status,
@@ -603,12 +664,100 @@ def _handle_inbound_reply(
         },
     )
 
+    log_conversation_turn(
+        shortlist_id=item["id"],
+        req_id=req_id,
+        candidate_id=cand_id,
+        direction="inbound",
+        sender=item["email_norm"],
+        body=email_body,
+        reply_bucket=bucket,
+        auto_generated=False,
+    )
+
+    ai_turns = int(item.get("ai_reply_count") or 0)
+    max_turns = _get_max_ai_reply_turns()
+    needs_human = False
+    followup_after = None
+    auto_reply_result = None
+
+    if bucket == "Rate/Notice Question":
+        needs_human = True
+    elif bucket == "Out of Office":
+        gen = generate_autonomous_reply(bucket, {}, item["name"], email_body)
+        followup_after = gen.get("followup_after")
+    elif is_auto_reply_enabled() and not is_kill_switch_enabled():
+        if bucket in {"Interested", "Not Interested"} and ai_turns >= max_turns:
+            needs_human = True
+            log_audit(
+                actor="Autonomy Guardrail",
+                action="AUTO_REPLY_TURN_CAP",
+                details=(
+                    f"Turn cap reached ({ai_turns}/{max_turns}) for {item['name']}; "
+                    "handed off to human recruiter."
+                ),
+                req_id=req_id,
+            )
+        elif bucket in {"Interested", "Not Interested", "Unsubscribe/STOP"}:
+            req_facts = {
+                "req_id": req_id,
+                "role_title": item.get("role_title", "the role"),
+                "location": item.get("req_location", "Bengaluru"),
+                "work_mode": item.get("work_mode", "Hybrid"),
+                "notice_ceiling": item.get("notice_ceiling", 30),
+            }
+            gen = generate_autonomous_reply(bucket, req_facts, item["name"], email_body)
+            if gen.get("action") == "send_reply" and gen.get("reply_body"):
+                reply_subj = f"Re: Infosight Consulting Opportunity: {req_facts['role_title']} ({req_id})"
+                out_receipt = send_gmail_message(
+                    to_email=item["email_norm"],
+                    subject=reply_subj,
+                    body=gen["reply_body"],
+                    thread_id=item.get("last_thread_id"),
+                )
+                mark_message_processed(out_receipt["message_id"], out_receipt["thread_id"], direction="outbound")
+                upload_json_to_drive(
+                    item["drive_logs_id"],
+                    f"{cand_id}_autoreply_{out_receipt['message_id']}.json",
+                    {
+                        "req_id": req_id,
+                        "candidate_id": cand_id,
+                        "bucket": bucket,
+                        "turn_number": ai_turns + 1,
+                        "receipt": out_receipt,
+                    },
+                )
+                log_conversation_turn(
+                    shortlist_id=item["id"],
+                    req_id=req_id,
+                    candidate_id=cand_id,
+                    direction="outbound",
+                    sender="Infosight AI Agent (Auto)",
+                    body=gen["reply_body"],
+                    reply_bucket=bucket,
+                    auto_generated=True,
+                )
+                if bucket != "Unsubscribe/STOP":
+                    ai_turns += 1
+                if bucket == "Not Interested":
+                    new_status = "CLOSED_NOT_INTERESTED"
+                auto_reply_result = {"sent": True, "receipt": out_receipt, "reason": gen.get("reason")}
+                log_audit(
+                    actor="Infosight AI Agent (Auto)",
+                    action="AUTO_REPLY_SENT",
+                    details=f"Sent bounded auto-reply ({bucket}, turn {ai_turns}/{max_turns}) to {item['email_norm']}.",
+                    req_id=req_id,
+                )
+
     update_shortlist(
         item["id"],
         {
             "review_status": new_status,
             "last_reply_bucket": bucket,
             "last_reply_text": email_body,
+            "ai_reply_count": ai_turns,
+            "needs_human": needs_human,
+            "followup_after": followup_after,
             "updated_at": utc_now(),
         },
     )
@@ -620,18 +769,32 @@ def _handle_inbound_reply(
         action="REPLY_CLASSIFIED",
         details=(
             f"From {item['name']} ({item['email_norm']}): bucket='{bucket}', "
-            f"stop_on_reply={should_stop}, opt_out={should_opt_out}.{att_note}"
+            f"stop_on_reply={should_stop}, opt_out={should_opt_out}, needs_human={needs_human}.{att_note}"
         ),
         req_id=req_id,
     )
     if message_id:
         mark_message_processed(message_id, item.get("last_thread_id"), direction="inbound")
 
+    _best_effort_sheet_writeback(
+        item,
+        {
+            "Stage": new_status,
+            "Last Reply Intent": bucket,
+            "REQ ID": req_id,
+            "Last Contacted": utc_now(),
+        },
+    )
+
     return {
         "shortlist_id": item["id"],
         "classification": classification,
         "review_status": new_status,
         "saved_attachments": saved_attachments,
+        "needs_human": needs_human,
+        "followup_after": followup_after,
+        "ai_reply_count": ai_turns,
+        "auto_reply": auto_reply_result,
     }
 
 
@@ -710,6 +873,209 @@ def toggle_kill_switch(body: KillSwitchBody):
 @app.get("/api/audit")
 def get_audit(req_id: str | None = None, limit: int = 50):
     return {"logs": list_audit_logs(req_id=req_id, limit=limit)}
+
+
+@app.get("/api/system/auto-reply")
+def get_auto_reply_status():
+    return {
+        "enabled": is_auto_reply_enabled(),
+        "max_ai_reply_turns": _get_max_ai_reply_turns(),
+    }
+
+
+@app.post("/api/system/auto-reply")
+def toggle_auto_reply(body: AutoReplyBody):
+    set_auto_reply_enabled(body.enabled)
+    log_audit(
+        actor=body.actor,
+        action="AUTO_REPLY_ON" if body.enabled else "AUTO_REPLY_OFF",
+        details=(
+            f"Safe two-way autonomous replies enabled (max {_get_max_ai_reply_turns()} turns; Rate/Notice always human takeover)."
+            if body.enabled
+            else "Autonomous replies paused; human recruiter replies only."
+        ),
+    )
+    return {
+        "enabled": body.enabled,
+        "max_ai_reply_turns": _get_max_ai_reply_turns(),
+    }
+
+
+@app.get("/api/shortlist/{shortlist_id}/turns")
+def get_shortlist_turns(shortlist_id: int):
+    _require_shortlist(shortlist_id)
+    return {"shortlist_id": shortlist_id, "turns": list_conversation_turns(shortlist_id=shortlist_id)}
+
+
+@app.post("/api/sheets/sync")
+def sync_candidate_sheet(body: SheetSyncBody):
+    """Import/dedupe candidates from Google Sheets (or local CSV mirror) and optionally score against req_id."""
+    sheet_data = read_candidate_sheet(sheet_id=body.sheet_id, tab_name=body.tab_name)
+    rows = sheet_data["rows"]
+    now = utc_now()
+    imported: list[str] = []
+    shortlisted = 0
+
+    req_row = get_requirement(body.req_id) if body.req_id else None
+    if body.req_id and not req_row:
+        raise HTTPException(status_code=404, detail=f"Requirement {body.req_id} not found.")
+
+    jd_json = None
+    if req_row:
+        jd_json = {
+            "role_title": req_row["role_title"],
+            "must_have_skills": req_row["must_have_skills"],
+            "location": req_row["location"],
+            "work_mode": req_row["work_mode"],
+            "notice_ceiling_days": req_row["notice_ceiling"],
+        }
+
+    for row in rows:
+        email = row.get("email_norm") or "unknown@example.com"
+        parsed = {
+            "name": row["name"],
+            "email": email,
+            "phone": row.get("phone_e164", ""),
+            "location": row.get("location", "Unknown"),
+            "years_exp": row.get("years_exp", 0),
+            "notice_days": row.get("notice_days", 30),
+            "matched_skills": row.get("skills", []),
+            "missing_must_haves": [],
+            "risk_flags": [],
+            "evidence_notes": f"Imported from {sheet_data['mode']} row {row['row_index']}.",
+            "source_type": "google_sheet",
+            "sheet_id": sheet_data["sheet_id"],
+            "sheet_tab": sheet_data["tab_name"],
+            "sheet_row_index": row["row_index"],
+        }
+
+        if jd_json:
+            synthetic_text = (
+                f"{row['name']}\nEmail: {email}\nPhone: {row.get('phone_e164','')}\n"
+                f"Location: {row.get('location','Unknown')}\n"
+                f"Experience: {row.get('years_exp',0)} years\n"
+                f"Notice Period: {row.get('notice_days',30)} days\n"
+                f"Skills: {', '.join(row.get('skills',[]))}"
+            )
+            scored = parse_and_score_cv(jd_json, synthetic_text)
+            scored.update(
+                {
+                    "source_type": "google_sheet",
+                    "sheet_id": sheet_data["sheet_id"],
+                    "sheet_tab": sheet_data["tab_name"],
+                    "sheet_row_index": row["row_index"],
+                }
+            )
+            parsed = scored
+
+        cid = find_or_create_candidate(
+            cv_hash=row["cv_hash"],
+            data={
+                "name": row["name"],
+                "email_norm": email,
+                "phone_e164": row.get("phone_e164", ""),
+                "source_file_id": row.get("cv_link") or f"sheet:{sheet_data['sheet_id']}:row{row['row_index']}",
+                "source_filename": f"Sheet row {row['row_index']} ({sheet_data['tab_name']})",
+                "parsed_json": parsed,
+                "created_at": now,
+            },
+        )
+        imported.append(cid)
+
+        if req_row and int(parsed.get("match_score", 0)) >= 45:
+            tier = (
+                "Tier 1"
+                if int(parsed["match_score"]) >= 70
+                and not any(
+                    "mismatch" in rf.lower() or "exceeds ceiling" in rf.lower()
+                    for rf in parsed.get("risk_flags", [])
+                )
+                else "Tier 2"
+            )
+            upsert_shortlist(
+                {
+                    "req_id": req_row["req_id"],
+                    "candidate_id": cid,
+                    "match_score": int(parsed["match_score"]),
+                    "matched_skills": parsed.get("matched_skills", []),
+                    "missing_must_haves": parsed.get("missing_must_haves", []),
+                    "evidence_notes": parsed.get("evidence_notes", ""),
+                    "risk_flags": parsed.get("risk_flags", []),
+                    "tier": tier,
+                    "review_status": "PENDING_APPROVAL",
+                    "drive_cv_url": row.get("cv_link") or None,
+                    "updated_at": now,
+                }
+            )
+            shortlisted += 1
+
+    log_audit(
+        actor=body.actor,
+        action="SHEET_SYNCED",
+        details=(
+            f"Synced {len(imported)} row(s) from {sheet_data['mode']} ({sheet_data['sheet_id']})"
+            + (f"; matched {shortlisted} into {body.req_id}." if body.req_id else ".")
+        ),
+        req_id=body.req_id,
+    )
+    return {
+        "mode": sheet_data["mode"],
+        "sheet_id": sheet_data["sheet_id"],
+        "tab_name": sheet_data["tab_name"],
+        "imported_count": len(imported),
+        "shortlisted_count": shortlisted,
+        "candidate_ids": imported,
+    }
+
+
+@app.get("/api/resumes/export")
+def export_resumes():
+    """Export all processed resumes as .xlsx (if openpyxl installed) or .csv fallback."""
+    import csv
+    import io
+
+    resumes = list_all_resumes()
+    cols = [
+        "candidate_id", "name", "email", "phone", "skills", "experience_years",
+        "notice_period_days", "location", "file_name", "drive_cv_url", "risk_flags", "parsed_at",
+    ]
+    rows = []
+    for r in resumes:
+        rows.append(
+            {
+                **r,
+                "skills": ", ".join(r.get("skills") or []),
+                "risk_flags": "; ".join(r.get("risk_flags") or []),
+            }
+        )
+
+    try:
+        from openpyxl import Workbook  # type: ignore[import-not-found]
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Candidates"
+        ws.append(cols)
+        for row in rows:
+            ws.append([row.get(c, "") for c in cols])
+        buf = io.BytesIO()
+        wb.save(buf)
+        return Response(
+            content=buf.getvalue(),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="infosight_candidates.xlsx"'},
+        )
+    except Exception:
+        sbuf = io.StringIO()
+        writer = csv.DictWriter(sbuf, fieldnames=cols)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({c: row.get(c, "") for c in cols})
+        return Response(
+            content=sbuf.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="infosight_candidates.csv"'},
+        )
 
 
 @app.get("/api/drive/browse", response_class=HTMLResponse)

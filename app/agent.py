@@ -362,6 +362,154 @@ def classify_reply(email_body: str) -> dict[str, Any]:
     ).model_dump()
 
 
+class AutonomousReply(BaseModel):
+    action: Literal["send_reply", "human_takeover", "reschedule"]
+    reply_body: str = ""
+    followup_after: str | None = None
+    reason: str = ""
+
+
+def extract_return_date(email_body: str) -> str | None:
+    """Best-effort extraction of an Out-of-Office return date as text."""
+    patterns = [
+        r"(?:return(?:ing)?|back)\s+(?:on|by|after)\s+([A-Za-z0-9 ,/\-]+)",
+        r"until\s+([A-Za-z0-9 ,/\-]+)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, email_body, re.IGNORECASE)
+        if m:
+            return m.group(1).strip(" .,;\n")[:40]
+    return None
+
+
+def _contains_forbidden_promises(text: str) -> bool:
+    """Guard against LLM inventing CTC bands, buyout promises, or confidential fees."""
+    lower = text.lower()
+    forbidden = ("lpa", "lakhs", "₹", "rs.", "ctc is", "salary is", "budget is", "buyout guaranteed")
+    return any(tok in lower for tok in forbidden)
+
+
+def generate_autonomous_reply(
+    bucket: str,
+    req_facts: dict[str, Any],
+    candidate_name: str,
+    inbound_body: str,
+) -> dict[str, Any]:
+    """Generate a strictly grounded, policy-bounded autonomous reply.
+
+    Rules enforced OUTSIDE the prompt:
+    - Rate/Notice Question -> ALWAYS human_takeover (AI never negotiates CTC/buyouts/client names)
+    - Out of Office -> ALWAYS reschedule (no email sent)
+    - Unsubscribe/STOP -> single removal confirmation, zero follow-up questions
+    - Interested / Not Interested -> grounded ONLY in approved req_facts
+    """
+    first_name = (candidate_name or "there").split()[0]
+    role = req_facts.get("role_title", "the role")
+    req_id = req_facts.get("req_id", "")
+    location = req_facts.get("location", "Bengaluru")
+    work_mode = req_facts.get("work_mode", "Hybrid")
+    notice_ceiling = req_facts.get("notice_ceiling", 30)
+
+    # Hard boundaries enforced outside LLM prompt
+    if bucket == "Rate/Notice Question":
+        return AutonomousReply(
+            action="human_takeover",
+            reason="Compensation, notice buyout, or client-specific question requires human recruiter takeover.",
+        ).model_dump()
+
+    if bucket == "Out of Office":
+        ret = extract_return_date(inbound_body)
+        return AutonomousReply(
+            action="reschedule",
+            followup_after=ret or "After OOO return",
+            reason=f"Out of Office detected (return: {ret or 'unspecified'}). Follow-up paused silently.",
+        ).model_dump()
+
+    if bucket == "Unsubscribe/STOP":
+        return AutonomousReply(
+            action="send_reply",
+            reply_body=(
+                f"Hi {first_name},\n\n"
+                "You have been unsubscribed from future recruiting outreach from Infosight Consulting. "
+                "We will not send any further messages regarding this role.\n\n"
+                "Best regards,\nInfosight RMG & Recruiting Agent"
+            ),
+            reason="Single opt-out confirmation sent; email added to global opt_outs.",
+        ).model_dump()
+
+    # Try Gemini ONLY for Interested / Not Interested, strictly grounded in approved req_facts
+    if is_gemini_configured() and bucket in {"Interested", "Not Interested"}:
+        try:
+            client = _get_genai_client()
+            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            safe_facts = {
+                "req_id": req_id,
+                "role_title": role,
+                "location": location,
+                "work_mode": work_mode,
+                "notice_ceiling_days": notice_ceiling,
+            }
+            if bucket == "Interested":
+                task = (
+                    "Thank the candidate briefly, confirm the location and work mode from APPROVED_FACTS, "
+                    "and ask 2 concise screening questions: (1) availability for a 20-minute screening call "
+                    "tomorrow between 11 AM-4 PM IST, and (2) current notice period."
+                )
+            else:
+                task = (
+                    "Write a polite, low-pressure 2-sentence close-the-loop reply thanking them and asking "
+                    "if we may keep their profile on file for future matching tech roles."
+                )
+            resp = client.models.generate_content(
+                model=model,
+                contents=(
+                    f"You are Infosight Consulting's recruiting assistant. {task}\n"
+                    "STRICT RULES: Use ONLY APPROVED_FACTS. NEVER mention or invent salary, CTC, buyouts, "
+                    "bill rates, or client names. Sign off as 'Infosight RMG & Recruiting Agent'.\n\n"
+                    f"APPROVED_FACTS:\n{json.dumps(safe_facts)}\n\n"
+                    f"CANDIDATE_FIRST_NAME: {first_name}\n"
+                    f"CANDIDATE_REPLY:\n{inbound_body}"
+                ),
+            )
+            text = (resp.text or "").strip()
+            if text and not _contains_forbidden_promises(text):
+                return AutonomousReply(
+                    action="send_reply",
+                    reply_body=text,
+                    reason=f"Grounded Gemini autonomous reply generated for '{bucket}'.",
+                ).model_dump()
+        except Exception as exc:
+            print(f"[agent] Gemini autonomous reply failed, using grounded template: {exc}")
+
+    # Deterministic grounded fallbacks (zero hallucination risk)
+    if bucket == "Interested":
+        return AutonomousReply(
+            action="send_reply",
+            reply_body=(
+                f"Hi {first_name},\n\n"
+                f"Thanks for getting back to us about the {role} ({req_id}) opportunity — "
+                f"the role is based in {location} ({work_mode}).\n\n"
+                "To help us schedule next steps, could you quickly confirm:\n"
+                "1. Are you available for a 20-minute screening call tomorrow between 11 AM–4 PM IST?\n"
+                f"2. What is your current notice period (our target is up to {notice_ceiling} days)?\n\n"
+                "Best regards,\nInfosight RMG & Recruiting Agent"
+            ),
+            reason="Grounded screening reply for Interested candidate.",
+        ).model_dump()
+
+    # Not Interested
+    return AutonomousReply(
+        action="send_reply",
+        reply_body=(
+            f"Hi {first_name},\n\n"
+            f"Thanks for letting us know about the {role} ({req_id}) role — completely understand! "
+            "Should we keep your profile on file for future AI/tech roles that better match your preferences?\n\n"
+            "Best regards,\nInfosight RMG & Recruiting Agent"
+        ),
+        reason="Polite close-the-loop reply for Not Interested candidate.",
+    ).model_dump()
+
+
 class PipelineState(TypedDict, total=False):
     raw_jd: str
     target_count: int

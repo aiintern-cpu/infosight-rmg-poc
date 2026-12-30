@@ -165,6 +165,9 @@ def init_db() -> None:
                 tier TEXT NOT NULL DEFAULT 'Tier 2',
                 review_status TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
                 touch_count INTEGER NOT NULL DEFAULT 0,
+                ai_reply_count INTEGER NOT NULL DEFAULT 0,
+                needs_human INTEGER NOT NULL DEFAULT 0,
+                followup_after TEXT,
                 last_thread_id TEXT,
                 last_reply_bucket TEXT,
                 last_reply_text TEXT,
@@ -173,6 +176,19 @@ def init_db() -> None:
                 UNIQUE(req_id, candidate_id),
                 FOREIGN KEY (req_id) REFERENCES requirements(req_id) ON DELETE CASCADE,
                 FOREIGN KEY (candidate_id) REFERENCES candidates(candidate_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS conversation_turns (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shortlist_id INTEGER,
+                req_id TEXT,
+                candidate_id TEXT,
+                direction TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                body TEXT NOT NULL,
+                reply_bucket TEXT,
+                auto_generated INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS opt_outs (
@@ -225,6 +241,23 @@ def init_db() -> None:
             """,
             (utc_now(),),
         )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO system_flags (key, value, updated_at)
+            VALUES ('auto_reply_enabled', 'false', ?)
+            """,
+            (utc_now(),),
+        )
+        # Lightweight migration for existing local SQLite DBs
+        for col_sql in (
+            "ALTER TABLE shortlists ADD COLUMN ai_reply_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE shortlists ADD COLUMN needs_human INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE shortlists ADD COLUMN followup_after TEXT",
+        ):
+            try:
+                conn.execute(col_sql)
+            except sqlite3.OperationalError:
+                pass
 
 
 # --- Audit logs ---
@@ -309,6 +342,104 @@ def set_system_flag(key: str, value: str) -> None:
 
 def is_kill_switch_enabled() -> bool:
     return get_system_flag("kill_switch_enabled", "false").lower() == "true"
+
+
+def is_auto_reply_enabled() -> bool:
+    return get_system_flag("auto_reply_enabled", "false").lower() == "true"
+
+
+def set_auto_reply_enabled(enabled: bool) -> None:
+    set_system_flag("auto_reply_enabled", "true" if enabled else "false")
+
+
+def log_conversation_turn(
+    shortlist_id: int,
+    req_id: str,
+    candidate_id: str,
+    direction: str,
+    sender: str,
+    body: str,
+    reply_bucket: str | None = None,
+    auto_generated: bool = False,
+) -> None:
+    payload = {
+        "shortlist_id": shortlist_id,
+        "req_id": req_id,
+        "candidate_id": candidate_id,
+        "direction": direction,
+        "sender": sender,
+        "body": body,
+        "reply_bucket": reply_bucket,
+        "auto_generated": bool(auto_generated),
+        "created_at": utc_now(),
+    }
+    if is_supabase_configured():
+        try:
+            _get_sb().table("conversation_turns").insert(payload).execute()
+        except Exception as exc:
+            print(f"[db] Warning: conversation_turns insert skipped (run schema_v2_sheets_autonomy.sql): {exc}")
+        return
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_turns (
+                shortlist_id, req_id, candidate_id, direction, sender,
+                body, reply_bucket, auto_generated, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                shortlist_id,
+                req_id,
+                candidate_id,
+                direction,
+                sender,
+                body,
+                reply_bucket,
+                1 if auto_generated else 0,
+                payload["created_at"],
+            ),
+        )
+
+
+def list_conversation_turns(
+    shortlist_id: int | None = None,
+    candidate_id: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    if is_supabase_configured():
+        try:
+            q = _get_sb().table("conversation_turns").select("*").order("id", desc=False).limit(limit)
+            if shortlist_id is not None:
+                q = q.eq("shortlist_id", shortlist_id)
+            if candidate_id is not None:
+                q = q.eq("candidate_id", candidate_id)
+            return q.execute().data or []
+        except Exception as exc:
+            print(f"[db] Warning: conversation_turns query skipped: {exc}")
+            return []
+
+    clauses = []
+    params: list[Any] = []
+    if shortlist_id is not None:
+        clauses.append("shortlist_id = ?")
+        params.append(shortlist_id)
+    if candidate_id is not None:
+        clauses.append("candidate_id = ?")
+        params.append(candidate_id)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(limit)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM conversation_turns {where} ORDER BY id ASC LIMIT ?",
+            params,
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["auto_generated"] = bool(d.get("auto_generated"))
+        out.append(d)
+    return out
 
 
 def set_drive_sync_status(
@@ -851,8 +982,8 @@ def get_shortlist_by_req(req_id: str) -> list[dict[str, Any]]:
             SELECT
                 s.id, s.req_id, s.candidate_id, s.match_score, s.matched_skills,
                 s.missing_must_haves, s.evidence_notes, s.risk_flags, s.tier,
-                s.review_status, s.touch_count, s.last_thread_id,
-                s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
+                s.review_status, s.touch_count, s.ai_reply_count, s.needs_human, s.followup_after,
+                s.last_thread_id, s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
                 c.name, c.email_norm, c.phone_e164, c.cv_hash, c.source_filename, c.parsed_json
             FROM shortlists s
             JOIN candidates c ON c.candidate_id = s.candidate_id
@@ -892,8 +1023,8 @@ def get_shortlist_joined(shortlist_id: int) -> dict[str, Any] | None:
             SELECT
                 s.id, s.req_id, s.candidate_id, s.match_score, s.matched_skills,
                 s.missing_must_haves, s.evidence_notes, s.risk_flags, s.tier,
-                s.review_status, s.touch_count, s.last_thread_id,
-                s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
+                s.review_status, s.touch_count, s.ai_reply_count, s.needs_human, s.followup_after,
+                s.last_thread_id, s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
                 c.name, c.email_norm, c.phone_e164, c.cv_hash, c.source_filename, c.parsed_json,
                 r.role_title, r.must_have_skills, r.location AS req_location,
                 r.work_mode, r.notice_ceiling, r.drive_logs_id, r.drive_cvs_id
@@ -935,7 +1066,17 @@ def update_shortlist(shortlist_id: int, fields: dict[str, Any]) -> None:
     if not fields:
         return
     if is_supabase_configured():
-        _get_sb().table("shortlists").update(fields).eq("id", shortlist_id).execute()
+        try:
+            _get_sb().table("shortlists").update(fields).eq("id", shortlist_id).execute()
+        except Exception as exc:
+            # Graceful fallback if schema_v2_sheets_autonomy.sql hasn't been applied yet
+            optional_v2 = {"ai_reply_count", "needs_human", "followup_after"}
+            core_fields = {k: v for k, v in fields.items() if k not in optional_v2}
+            if core_fields and len(core_fields) < len(fields):
+                print(f"[db] Warning: retrying update_shortlist without v2 columns: {exc}")
+                _get_sb().table("shortlists").update(core_fields).eq("id", shortlist_id).execute()
+            else:
+                raise
         return
 
     assignments = ", ".join(f"{k} = ?" for k in fields.keys())
