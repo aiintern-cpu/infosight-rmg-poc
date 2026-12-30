@@ -128,6 +128,34 @@ def run_tests() -> None:
         assert "OUTREACH_SENT" in actions
         assert "REPLY_CLASSIFIED" in actions
 
+        # Verify GET /api/resumes & drive_sync metadata in /api/system/status
+        resumes_res = client.get("/api/resumes")
+        assert resumes_res.status_code == 200, resumes_res.text
+        rj = resumes_res.json()
+        assert rj["total_resumes"] == len(rj["resumes"]) >= 4
+        assert rj["drive_sync"]["status"] == "synced"
+        assert rj["drive_sync"]["last_synced_at"] is not None
+        assert "library_folder_id" in rj["drive_sync"]
+        required_fields = {
+            "candidate_id", "name", "email", "phone", "skills",
+            "experience_years", "notice_period_days", "location",
+            "file_name", "drive_cv_url", "cv_hash", "risk_flags", "parsed_at",
+        }
+        assert required_fields.issubset(rj["resumes"][0].keys())
+
+        # Optional filters
+        risky = client.get("/api/resumes?has_risk_flags=true").json()["resumes"]
+        assert all(bool(r["risk_flags"]) for r in risky)
+        clean = client.get("/api/resumes?has_risk_flags=false").json()["resumes"]
+        assert all(not r["risk_flags"] for r in clean)
+        searched = client.get("/api/resumes?search=ananya").json()["resumes"]
+        assert len(searched) == 1 and "ananya" in searched[0]["name"].lower()
+
+        # /api/system/status also exposes drive_sync
+        sys_st = client.get("/api/system/status").json()
+        assert sys_st["drive_sync"]["status"] == "synced"
+        assert sys_st["drive_sync"]["last_synced_at"] == rj["drive_sync"]["last_synced_at"]
+
         # Dashboard HTML & healthcheck served cleanly
         html_res = client.get("/")
         assert html_res.status_code == 200 and "Infosight AI" in html_res.text

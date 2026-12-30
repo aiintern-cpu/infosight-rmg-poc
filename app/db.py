@@ -211,6 +211,20 @@ def init_db() -> None:
             """,
             (utc_now(),),
         )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO system_flags (key, value, updated_at)
+            VALUES ('drive_sync_status', 'idle', ?)
+            """,
+            (utc_now(),),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO system_flags (key, value, updated_at)
+            VALUES ('drive_sync_last_synced_at', '', ?)
+            """,
+            (utc_now(),),
+        )
 
 
 # --- Audit logs ---
@@ -295,6 +309,38 @@ def set_system_flag(key: str, value: str) -> None:
 
 def is_kill_switch_enabled() -> bool:
     return get_system_flag("kill_switch_enabled", "false").lower() == "true"
+
+
+def set_drive_sync_status(
+    status: str,
+    last_synced_at: str | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """Persist Drive CV library sync status inside system_flags."""
+    set_system_flag("drive_sync_status", status)
+    if last_synced_at is not None:
+        set_system_flag("drive_sync_last_synced_at", last_synced_at)
+    if error is not None:
+        set_system_flag("drive_sync_error", error[:300])
+    elif status in {"syncing", "synced"}:
+        set_system_flag("drive_sync_error", "")
+    return get_drive_sync_status()
+
+
+def get_drive_sync_status() -> dict[str, Any]:
+    """Read the latest Drive CV library sync metadata from system_flags."""
+    status = get_system_flag("drive_sync_status", "idle") or "idle"
+    last_synced = get_system_flag("drive_sync_last_synced_at", "") or None
+    err = get_system_flag("drive_sync_error", "") or None
+    library_id = os.getenv("DRIVE_LIBRARY_ID", "").strip() or "local:00_Internal_CV_Library"
+    result: dict[str, Any] = {
+        "status": status,
+        "last_synced_at": last_synced,
+        "library_folder_id": library_id,
+    }
+    if err:
+        result["error"] = err
+    return result
 
 
 # --- Opt-outs ---
@@ -636,6 +682,109 @@ def get_candidate(candidate_id: str) -> dict[str, Any] | None:
             "SELECT * FROM candidates WHERE candidate_id = ?", (candidate_id,)
         ).fetchone()
     return serialize_row(row) if row else None
+
+
+def _derive_drive_cv_url(source_file_id: str | None, linked_url: str | None) -> str | None:
+    if linked_url:
+        return linked_url
+    if not source_file_id:
+        return None
+    if source_file_id.startswith("local:"):
+        return f"/local-drive/{source_file_id.removeprefix('local:')}"
+    return f"https://drive.google.com/file/d/{source_file_id}/view"
+
+
+def list_all_resumes(
+    search: str | None = None,
+    has_risk_flags: bool | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch all unique processed candidates ordered by most recent parsed_at."""
+    if is_supabase_configured():
+        sb = _get_sb()
+        cands = (
+            sb.table("candidates")
+            .select("*")
+            .order("created_at", desc=True)
+            .execute()
+            .data
+            or []
+        )
+        sls = (
+            sb.table("shortlists")
+            .select("candidate_id, drive_cv_url, updated_at")
+            .order("updated_at", desc=True)
+            .execute()
+            .data
+            or []
+        )
+        latest_cv_url: dict[str, str] = {}
+        for s in sls:
+            cid = s.get("candidate_id")
+            if cid and s.get("drive_cv_url") and cid not in latest_cv_url:
+                latest_cv_url[cid] = s["drive_cv_url"]
+        raw_rows = [serialize_row(r) for r in cands]
+    else:
+        with get_conn() as conn:
+            cands = conn.execute(
+                "SELECT * FROM candidates ORDER BY created_at DESC, candidate_id DESC"
+            ).fetchall()
+            sls = conn.execute(
+                "SELECT candidate_id, drive_cv_url FROM shortlists ORDER BY updated_at DESC"
+            ).fetchall()
+        latest_cv_url = {}
+        for s in sls:
+            cid = s["candidate_id"]
+            if cid and s["drive_cv_url"] and cid not in latest_cv_url:
+                latest_cv_url[cid] = s["drive_cv_url"]
+        raw_rows = [serialize_row(r) for r in cands]
+
+    search_q = search.strip().lower() if search and search.strip() else None
+    results: list[dict[str, Any]] = []
+
+    for r in raw_rows:
+        parsed = r.get("parsed_json") if isinstance(r.get("parsed_json"), dict) else {}
+        matched_skills = parsed.get("matched_skills") or []
+        skills = list(dict.fromkeys(str(s) for s in matched_skills))
+        risk_flags = list(parsed.get("risk_flags") or [])
+
+        item = {
+            "candidate_id": r["candidate_id"],
+            "name": r["name"],
+            "email": r["email_norm"],
+            "phone": r.get("phone_e164") or parsed.get("phone") or "",
+            "skills": skills,
+            "experience_years": parsed.get("years_exp"),
+            "notice_period_days": parsed.get("notice_days"),
+            "location": parsed.get("location") or "Unknown",
+            "file_name": r.get("source_filename") or "",
+            "drive_cv_url": _derive_drive_cv_url(
+                r.get("source_file_id"), latest_cv_url.get(r["candidate_id"])
+            ),
+            "cv_hash": r["cv_hash"],
+            "risk_flags": risk_flags,
+            "parsed_at": r["created_at"],
+        }
+
+        if has_risk_flags is True and not risk_flags:
+            continue
+        if has_risk_flags is False and risk_flags:
+            continue
+        if search_q:
+            haystack = " ".join(
+                [
+                    item["name"],
+                    item["email"],
+                    item["location"],
+                    item["file_name"],
+                    " ".join(skills),
+                ]
+            ).lower()
+            if search_q not in haystack:
+                continue
+
+        results.append(item)
+
+    return results
 
 
 # --- Shortlists ---

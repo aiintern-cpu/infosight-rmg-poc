@@ -33,6 +33,7 @@ from app.db import (  # noqa: E402
     get_active_gmail_threads,
     get_dashboard_counts,
     get_db_mode,
+    get_drive_sync_status,
     get_processed_message_ids,
     get_requirement,
     get_shortlist_by_req,
@@ -40,11 +41,13 @@ from app.db import (  # noqa: E402
     init_db,
     insert_requirement,
     is_kill_switch_enabled,
+    list_all_resumes,
     list_audit_logs,
     list_requirements_with_counts,
     log_audit,
     mark_message_processed,
     next_req_id,
+    set_drive_sync_status,
     set_system_flag,
     update_requirement,
     update_shortlist,
@@ -236,8 +239,22 @@ def system_status():
         "poll_interval_seconds": _get_poll_interval(),
         "last_poll_at": POLL_STATE["last_poll_at"],
         "last_poll_summary": POLL_STATE["last_poll_summary"],
+        "drive_sync": get_drive_sync_status(),
         "demo_auth_enabled": bool(os.getenv("DEMO_PASS", "")),
         "counts": get_dashboard_counts(),
+    }
+
+
+@app.get("/api/resumes")
+def list_resumes(
+    search: str | None = Query(default=None, description="Filter by name, skill, email, location, or file name"),
+    has_risk_flags: bool | None = Query(default=None, description="Filter by presence of risk flags"),
+):
+    resumes = list_all_resumes(search=search, has_risk_flags=has_risk_flags)
+    return {
+        "total_resumes": len(resumes),
+        "drive_sync": get_drive_sync_status(),
+        "resumes": resumes,
     }
 
 
@@ -249,14 +266,18 @@ def list_reqs():
 @app.post("/api/reqs")
 def create_req(body: CreateReqBody):
     req_id = next_req_id()
-    folders = provision_req_folders(req_id)
-
-    pipeline_state = run_intake_pipeline(
-        raw_jd=body.raw_jd,
-        target_count=body.target_count,
-        list_cvs_fn=list_and_download_cvs,
-        existing_hashes=set(),
-    )
+    set_drive_sync_status("syncing")
+    try:
+        folders = provision_req_folders(req_id)
+        pipeline_state = run_intake_pipeline(
+            raw_jd=body.raw_jd,
+            target_count=body.target_count,
+            list_cvs_fn=list_and_download_cvs,
+            existing_hashes=set(),
+        )
+    except Exception as exc:
+        set_drive_sync_status("error", error=str(exc))
+        raise
     jd = pipeline_state["jd_json"]
     scored = pipeline_state["scored_results"]
     duplicates_skipped = pipeline_state["duplicates_skipped"]
@@ -354,6 +375,7 @@ def create_req(body: CreateReqBody):
         ),
         req_id=req_id,
     )
+    set_drive_sync_status("synced", last_synced_at=utc_now())
 
     return {
         "requirement": req_row,
