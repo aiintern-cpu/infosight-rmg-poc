@@ -6,6 +6,7 @@ token.json
 # Local runtime artifacts
 data/
 local_drive/
+naukri_downloads/
 *.db
 *.db-journal
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -33,6 +33,7 @@ from app.db import (  # noqa: E402
     bump_requirement_step,
     find_or_create_candidate,
     get_active_gmail_threads,
+    get_candidate_by_hash,
     get_dashboard_counts,
     get_db_mode,
     get_drive_sync_status,
@@ -62,8 +63,10 @@ from app.db import (  # noqa: E402
 )
 from app.mcp_tools import (  # noqa: E402
     check_guardrails,
+    compute_sha256,
     copy_cv_to_shortlist,
     ensure_local_library_seeded,
+    extract_text_from_bytes,
     fetch_thread_replies,
     get_local_drive_root,
     is_live_drive_configured,
@@ -437,6 +440,142 @@ def get_shortlist(req_id: str):
     return {
         "requirement": req,
         "shortlist": get_shortlist_by_req(req_id),
+    }
+
+
+@app.post("/api/reqs/{req_id}/upload-cv")
+async def upload_cv_for_req(
+    req_id: str,
+    file: UploadFile = File(...),
+    source: str = Form(default="Naukri (Supervised)"),
+    actor: str = Form(default="Naukri Ingest Helper"),
+):
+    """Upload a single .pdf/.docx/.txt CV directly into a requirement's Drive folder & shortlist."""
+    req = get_requirement(req_id)
+    if not req:
+        raise HTTPException(status_code=404, detail=f"Requirement {req_id} not found.")
+
+    filename = Path(file.filename or "resume.pdf").name
+    ext = Path(filename).suffix.lower()
+    allowed_mime = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".txt": "text/plain",
+        ".md": "text/markdown",
+    }
+    if ext not in allowed_mime:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. Allowed: .pdf, .docx, .txt, .md.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    cv_hash = compute_sha256(raw_bytes)
+    existing = get_candidate_by_hash(cv_hash)
+    is_duplicate = existing is not None
+
+    cv_text = extract_text_from_bytes(filename, raw_bytes)
+    jd_json = {
+        "role_title": req["role_title"],
+        "must_have_skills": req["must_have_skills"],
+        "location": req["location"],
+        "work_mode": req["work_mode"],
+        "notice_ceiling_days": int(req["notice_ceiling"]),
+    }
+    parsed = parse_and_score_cv(jd_json, cv_text)
+    parsed["source_type"] = source
+
+    now = utc_now()
+    email_norm = str(parsed.get("email", "unknown@example.com")).strip().lower()
+
+    # Upload file into this requirement's 01_CVs/ folder
+    uploaded_cv = upload_bytes_to_drive(
+        req["drive_cvs_id"],
+        filename,
+        raw_bytes,
+        mime_type=allowed_mime[ext],
+    )
+
+    candidate_id = find_or_create_candidate(
+        cv_hash=cv_hash,
+        data={
+            "name": parsed["name"],
+            "email_norm": email_norm,
+            "phone_e164": parsed.get("phone", ""),
+            "source_file_id": uploaded_cv["id"],
+            "source_filename": filename,
+            "parsed_json": parsed,
+            "created_at": now,
+        },
+    )
+
+    # Upload parsed JSON into 02_Parsed_Profiles/
+    profile_doc = upload_json_to_drive(
+        req["drive_profiles_id"],
+        f"{candidate_id}_match_{parsed['match_score']}.json",
+        {
+            "req_id": req_id,
+            "candidate_id": candidate_id,
+            "cv_hash": cv_hash,
+            "source_filename": filename,
+            "source": source,
+            "parsed": parsed,
+        },
+    )
+
+    tier = (
+        "Tier 1"
+        if int(parsed["match_score"]) >= 70
+        and not any(
+            "mismatch" in rf.lower() or "exceeds ceiling" in rf.lower()
+            for rf in parsed.get("risk_flags", [])
+        )
+        else "Tier 2"
+    )
+    shortlist_id = upsert_shortlist(
+        {
+            "req_id": req_id,
+            "candidate_id": candidate_id,
+            "match_score": int(parsed["match_score"]),
+            "matched_skills": parsed.get("matched_skills", []),
+            "missing_must_haves": parsed.get("missing_must_haves", []),
+            "evidence_notes": parsed.get("evidence_notes", ""),
+            "risk_flags": parsed.get("risk_flags", []),
+            "tier": tier,
+            "review_status": "PENDING_APPROVAL",
+            "drive_cv_url": uploaded_cv["url"],
+            "updated_at": now,
+        }
+    )
+
+    log_audit(
+        actor=actor,
+        action="CV_UPLOADED_DUPLICATE" if is_duplicate else "CV_UPLOADED",
+        details=(
+            f"Uploaded '{filename}' from {source} -> {candidate_id} "
+            f"(score={parsed['match_score']}, tier={tier}, duplicate={is_duplicate})."
+        ),
+        req_id=req_id,
+    )
+
+    return {
+        "req_id": req_id,
+        "candidate_id": candidate_id,
+        "shortlist_id": shortlist_id,
+        "name": parsed["name"],
+        "email": email_norm,
+        "file_name": filename,
+        "cv_hash": cv_hash,
+        "duplicate": is_duplicate,
+        "match_score": int(parsed["match_score"]),
+        "tier": tier,
+        "risk_flags": parsed.get("risk_flags", []),
+        "review_status": "PENDING_APPROVAL",
+        "drive_cv_url": uploaded_cv["url"],
+        "parsed_profile_url": profile_doc["url"],
     }
 
 

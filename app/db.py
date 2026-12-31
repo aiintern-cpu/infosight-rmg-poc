@@ -762,6 +762,18 @@ def _next_candidate_id_from_list(cids: list[str]) -> str:
     return f"C-{max_num + 1}"
 
 
+def get_candidate_by_hash(cv_hash: str) -> dict[str, Any] | None:
+    if is_supabase_configured():
+        res = _get_sb().table("candidates").select("*").eq("cv_hash", cv_hash).limit(1).execute()
+        return serialize_row(res.data[0]) if res.data else None
+
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM candidates WHERE cv_hash = ?", (cv_hash,)
+        ).fetchone()
+    return serialize_row(row) if row else None
+
+
 def find_or_create_candidate(cv_hash: str, data: dict[str, Any]) -> str:
     if is_supabase_configured():
         sb = _get_sb()
