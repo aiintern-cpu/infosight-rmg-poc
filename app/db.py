@@ -127,6 +127,7 @@ def init_db() -> None:
                 target_count INTEGER NOT NULL DEFAULT 5,
                 status TEXT NOT NULL DEFAULT 'PENDING_REVIEW',
                 pipeline_step INTEGER NOT NULL DEFAULT 3,
+                is_urgent INTEGER NOT NULL DEFAULT 0,
                 raw_jd TEXT NOT NULL DEFAULT '',
                 drive_folder_id TEXT,
                 drive_cvs_id TEXT,
@@ -168,6 +169,9 @@ def init_db() -> None:
                 ai_reply_count INTEGER NOT NULL DEFAULT 0,
                 needs_human INTEGER NOT NULL DEFAULT 0,
                 followup_after TEXT,
+                approval_lane TEXT NOT NULL DEFAULT 'YELLOW',
+                meeting_link TEXT,
+                meeting_time TEXT,
                 last_thread_id TEXT,
                 last_reply_bucket TEXT,
                 last_reply_text TEXT,
@@ -250,14 +254,29 @@ def init_db() -> None:
         )
         # Lightweight migration for existing local SQLite DBs
         for col_sql in (
+            "ALTER TABLE requirements ADD COLUMN is_urgent INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE shortlists ADD COLUMN ai_reply_count INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE shortlists ADD COLUMN needs_human INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE shortlists ADD COLUMN followup_after TEXT",
+            "ALTER TABLE shortlists ADD COLUMN approval_lane TEXT NOT NULL DEFAULT 'YELLOW'",
+            "ALTER TABLE shortlists ADD COLUMN meeting_link TEXT",
+            "ALTER TABLE shortlists ADD COLUMN meeting_time TEXT",
         ):
             try:
                 conn.execute(col_sql)
             except sqlite3.OperationalError:
                 pass
+        for flag_key, flag_val in (
+            ("auto_approve_enabled", "false"),
+            ("followup_scheduler_enabled", "false"),
+            ("auto_calendar_booking_enabled", "false"),
+            ("digest_enabled", "false"),
+            ("auto_relax_notice_enabled", "true"),
+        ):
+            conn.execute(
+                "INSERT OR IGNORE INTO system_flags (key, value, updated_at) VALUES (?, ?, ?)",
+                (flag_key, flag_val, utc_now()),
+            )
 
 
 # --- Audit logs ---
@@ -350,6 +369,54 @@ def is_auto_reply_enabled() -> bool:
 
 def set_auto_reply_enabled(enabled: bool) -> None:
     set_system_flag("auto_reply_enabled", "true" if enabled else "false")
+
+
+def get_bool_flag(key: str, default: bool = False) -> bool:
+    return get_system_flag(key, "true" if default else "false").lower() == "true"
+
+
+def set_bool_flag(key: str, enabled: bool) -> None:
+    set_system_flag(key, "true" if enabled else "false")
+
+
+def list_all_shortlists_joined() -> list[dict[str, Any]]:
+    """Fetch all shortlist rows joined with candidate & requirement fields (used by scheduler & digest)."""
+    if is_supabase_configured():
+        rows = (
+            _get_sb()
+            .table("shortlists")
+            .select(
+                "*, candidates(name, email_norm, phone_e164, cv_hash, source_filename, parsed_json), "
+                "requirements(role_title, must_have_skills, location, work_mode, notice_ceiling, is_urgent, drive_logs_id, drive_cvs_id)"
+            )
+            .execute()
+            .data
+            or []
+        )
+        out: list[dict[str, Any]] = []
+        for raw in rows:
+            r = dict(raw)
+            cand = r.pop("candidates", None) or {}
+            req = r.pop("requirements", None) or {}
+            if "location" in req:
+                req["req_location"] = req.pop("location")
+            out.append(serialize_row({**r, **cand, **req}))
+        return out
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                s.*, c.name, c.email_norm, c.phone_e164, c.cv_hash, c.source_filename, c.parsed_json,
+                r.role_title, r.must_have_skills, r.location AS req_location,
+                r.work_mode, r.notice_ceiling, r.is_urgent, r.drive_logs_id, r.drive_cvs_id
+            FROM shortlists s
+            JOIN candidates c ON c.candidate_id = s.candidate_id
+            JOIN requirements r ON r.req_id = s.req_id
+            ORDER BY s.id ASC
+            """
+        ).fetchall()
+    return [serialize_row(r) for r in rows]
 
 
 def log_conversation_turn(
@@ -995,6 +1062,7 @@ def get_shortlist_by_req(req_id: str) -> list[dict[str, Any]]:
                 s.id, s.req_id, s.candidate_id, s.match_score, s.matched_skills,
                 s.missing_must_haves, s.evidence_notes, s.risk_flags, s.tier,
                 s.review_status, s.touch_count, s.ai_reply_count, s.needs_human, s.followup_after,
+                s.approval_lane, s.meeting_link, s.meeting_time,
                 s.last_thread_id, s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
                 c.name, c.email_norm, c.phone_e164, c.cv_hash, c.source_filename, c.parsed_json
             FROM shortlists s
@@ -1036,10 +1104,11 @@ def get_shortlist_joined(shortlist_id: int) -> dict[str, Any] | None:
                 s.id, s.req_id, s.candidate_id, s.match_score, s.matched_skills,
                 s.missing_must_haves, s.evidence_notes, s.risk_flags, s.tier,
                 s.review_status, s.touch_count, s.ai_reply_count, s.needs_human, s.followup_after,
+                s.approval_lane, s.meeting_link, s.meeting_time,
                 s.last_thread_id, s.last_reply_bucket, s.last_reply_text, s.drive_cv_url, s.updated_at,
                 c.name, c.email_norm, c.phone_e164, c.cv_hash, c.source_filename, c.parsed_json,
                 r.role_title, r.must_have_skills, r.location AS req_location,
-                r.work_mode, r.notice_ceiling, r.drive_logs_id, r.drive_cvs_id
+                r.work_mode, r.notice_ceiling, r.is_urgent, r.drive_logs_id, r.drive_cvs_id
             FROM shortlists s
             JOIN candidates c ON c.candidate_id = s.candidate_id
             JOIN requirements r ON r.req_id = s.req_id
@@ -1082,7 +1151,7 @@ def update_shortlist(shortlist_id: int, fields: dict[str, Any]) -> None:
             _get_sb().table("shortlists").update(fields).eq("id", shortlist_id).execute()
         except Exception as exc:
             # Graceful fallback if schema_v2_sheets_autonomy.sql hasn't been applied yet
-            optional_v2 = {"ai_reply_count", "needs_human", "followup_after"}
+            optional_v2 = {"ai_reply_count", "needs_human", "followup_after", "approval_lane", "meeting_link", "meeting_time"}
             core_fields = {k: v for k, v in fields.items() if k not in optional_v2}
             if core_fields and len(core_fields) < len(fields):
                 print(f"[db] Warning: retrying update_shortlist without v2 columns: {exc}")

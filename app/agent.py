@@ -382,6 +382,65 @@ def extract_return_date(email_body: str) -> str | None:
     return None
 
 
+def parse_candidate_slot(email_body: str) -> dict[str, Any] | None:
+    """Parse a proposed interview call time from a candidate reply (e.g. 'Tomorrow at 3 PM IST')."""
+    from datetime import datetime, timedelta, timezone
+
+    if is_gemini_configured():
+        try:
+            client = _get_genai_client()
+            model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            now_ist = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).isoformat()
+            resp = client.models.generate_content(
+                model=model,
+                contents=(
+                    f"Current IST time: {now_ist}. "
+                    "If the candidate proposes a specific meeting day & time in their reply, "
+                    "return JSON {\"has_slot\": true, \"iso_ist\": \"YYYY-MM-DDTHH:MM:00+05:30\", \"label\": \"...\"}. "
+                    "Otherwise return {\"has_slot\": false}.\n\n"
+                    f"Reply:\n{email_body}"
+                ),
+                config={"response_mime_type": "application/json"},
+            )
+            data = json.loads(resp.text)
+            if data.get("has_slot") and data.get("iso_ist"):
+                return {"iso_start": data["iso_ist"], "label": data.get("label", data["iso_ist"])}
+        except Exception as exc:
+            print(f"[agent] Gemini parse_candidate_slot failed, using fallback: {exc}")
+
+    # Deterministic IST time parser
+    lower = email_body.lower()
+    tm = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", lower)
+    if not tm:
+        return None
+    hour = int(tm.group(1))
+    minute = int(tm.group(2) or "0")
+    ampm = tm.group(3)
+    if ampm == "pm" and hour != 12:
+        hour += 12
+    if ampm == "am" and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(ist)
+    if "tomorrow" in lower:
+        day = now_ist.date() + timedelta(days=1)
+    elif "today" in lower:
+        day = now_ist.date()
+    else:
+        day = now_ist.date() + timedelta(days=1)
+        if day.weekday() >= 5:  # skip weekend -> Monday
+            day = day + timedelta(days=7 - day.weekday())
+
+    start_dt = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ist)
+    return {
+        "iso_start": start_dt.isoformat(),
+        "label": start_dt.strftime("%a %d %b, %I:%M %p IST"),
+    }
+
+
 def _contains_forbidden_promises(text: str) -> bool:
     """Guard against LLM inventing CTC bands, buyout promises, or confidential fees."""
     lower = text.lower()

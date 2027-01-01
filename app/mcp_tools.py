@@ -941,3 +941,218 @@ def write_back_to_sheet(
         writer = csv.writer(fh)
         writer.writerows(rows)
     return {"updated": True, "mode": "local_csv", "row_index": row_index, "fields": list(updates.keys())}
+
+
+# --- Google Calendar MCP Tools (Screening Call Booking) ---
+
+
+def _get_calendar_service():
+    from googleapiclient.discovery import build
+
+    return build("calendar", "v3", credentials=_get_google_creds())
+
+
+def _has_calendar_scope() -> bool:
+    try:
+        creds = _get_google_creds()
+        scopes = getattr(creds, "scopes", None) or []
+        return any("calendar" in s for s in scopes)
+    except Exception:
+        return False
+
+
+@_mcp_tool
+def get_free_calendar_slots(days_ahead: int = 3, duration_minutes: int = 20) -> dict[str, Any]:
+    """Return free 20-minute screening slots (11:00–16:00 IST) via Google Calendar API or fallback."""
+    from datetime import datetime, timedelta, timezone
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(ist)
+    candidate_days = []
+    d = now_ist.date() + timedelta(days=1)
+    while len(candidate_days) < max(1, min(14, days_ahead)):
+        if d.weekday() < 5:  # Mon-Fri
+            candidate_days.append(d)
+        d += timedelta(days=1)
+
+    proposed = []
+    for day in candidate_days:
+        for hour, minute in ((11, 0), (11, 30), (12, 0), (14, 0), (15, 0), (15, 30)):
+            start = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ist)
+            end = start + timedelta(minutes=duration_minutes)
+            proposed.append((start, end))
+
+    if is_live_gmail_configured() and _has_calendar_scope():
+        try:
+            service = _get_calendar_service()
+            t_min = proposed[0][0].isoformat()
+            t_max = proposed[-1][1].isoformat()
+            fb = service.freebusy().query(
+                body={
+                    "timeMin": t_min,
+                    "timeMax": t_max,
+                    "timeZone": "Asia/Kolkata",
+                    "items": [{"id": "primary"}],
+                }
+            ).execute()
+            busy = fb.get("calendars", {}).get("primary", {}).get("busy", [])
+            busy_ranges = [
+                (
+                    datetime.fromisoformat(b["start"].replace("Z", "+00:00")),
+                    datetime.fromisoformat(b["end"].replace("Z", "+00:00")),
+                )
+                for b in busy
+            ]
+            free_slots = []
+            for start, end in proposed:
+                overlaps = any(start < bend and end > bstart for bstart, bend in busy_ranges)
+                if not overlaps:
+                    free_slots.append(
+                        {
+                            "iso_start": start.isoformat(),
+                            "iso_end": end.isoformat(),
+                            "label": start.strftime("%a %d %b, %I:%M %p IST"),
+                        }
+                    )
+            return {"mode": "google_calendar", "slots": free_slots[:8]}
+        except Exception as exc:
+            print(f"[calendar] Live freebusy failed, using deterministic slots: {exc}")
+
+    return {
+        "mode": "simulated_calendar",
+        "slots": [
+            {
+                "iso_start": start.isoformat(),
+                "iso_end": end.isoformat(),
+                "label": start.strftime("%a %d %b, %I:%M %p IST"),
+            }
+            for start, end in proposed[:8]
+        ],
+    }
+
+
+@_mcp_tool
+def book_screening_call(
+    email: str,
+    slot_time: str,
+    req_id: str,
+    candidate_name: str = "Candidate",
+    role_title: str = "Screening Call",
+    duration_minutes: int = 20,
+) -> dict[str, Any]:
+    """Book a 20-minute screening call with a Google Meet link (Calendar API or simulated)."""
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        start = datetime.fromisoformat(slot_time.replace("Z", "+00:00"))
+    except ValueError:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        start = (datetime.now(ist) + timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0)
+    end = start + timedelta(minutes=duration_minutes)
+
+    if is_live_gmail_configured() and _has_calendar_scope():
+        try:
+            service = _get_calendar_service()
+            event_body = {
+                "summary": f"Infosight Screening: {candidate_name} — {role_title} ({req_id})",
+                "description": f"Automated 20-minute RMG screening call for {req_id}.",
+                "start": {"dateTime": start.isoformat(), "timeZone": "Asia/Kolkata"},
+                "end": {"dateTime": end.isoformat(), "timeZone": "Asia/Kolkata"},
+                "attendees": [{"email": email}],
+                "conferenceData": {
+                    "createRequest": {
+                        "requestId": f"infosight-{req_id}-{int(start.timestamp())}",
+                        "conferenceSolutionKey": {"type": "hangoutsMeet"},
+                    }
+                },
+            }
+            created = (
+                service.events()
+                .insert(calendarId="primary", body=event_body, conferenceDataVersion=1, sendUpdates="all")
+                .execute()
+            )
+            meet_link = created.get("hangoutLink") or created.get("htmlLink", "")
+            return {
+                "mode": "google_calendar",
+                "event_id": created["id"],
+                "meeting_link": meet_link,
+                "iso_start": start.isoformat(),
+                "iso_end": end.isoformat(),
+                "label": start.strftime("%a %d %b, %I:%M %p IST"),
+            }
+        except Exception as exc:
+            print(f"[calendar] Live booking failed, using simulated Meet link: {exc}")
+
+    code = compute_sha256(f"{email}|{req_id}|{start.isoformat()}".encode("utf-8"))[:10]
+    return {
+        "mode": "simulated_calendar",
+        "event_id": f"sim-evt-{code}",
+        "meeting_link": f"https://meet.google.com/sim-{code[:3]}-{code[3:7]}-{code[7:10]}",
+        "iso_start": start.isoformat(),
+        "iso_end": end.isoformat(),
+        "label": start.strftime("%a %d %b, %I:%M %p IST"),
+    }
+
+
+# --- Event-Driven Gmail Pub/Sub watch() & Email-to-Intake ([REQ]) ---
+
+
+@_mcp_tool
+def register_gmail_watch(topic_name: str | None = None) -> dict[str, Any]:
+    """Register Gmail API users().watch() push notifications to a Google Cloud Pub/Sub topic."""
+    topic = (topic_name or os.getenv("GMAIL_PUBSUB_TOPIC", "")).strip()
+    if not topic:
+        raise RuntimeError(
+            "GMAIL_PUBSUB_TOPIC is not set (e.g. projects/<project-id>/topics/infosight-gmail)."
+        )
+    if not is_live_gmail_configured():
+        raise RuntimeError("Live Gmail credentials are required to register Gmail watch().")
+
+    service = _get_gmail_service()
+    res = (
+        service.users()
+        .watch(userId="me", body={"topicName": topic, "labelIds": ["INBOX"]})
+        .execute()
+    )
+    return {"watching": True, "topic": topic, "history_id": res.get("historyId"), "expiration": res.get("expiration")}
+
+
+def fetch_req_intake_emails(processed_ids: set[str]) -> list[dict[str, Any]]:
+    """Fetch unread Gmail messages whose subject contains [REQ] for Email-to-Intake."""
+    if not is_live_gmail_configured():
+        return []
+
+    service = _get_gmail_service()
+    try:
+        listed = (
+            service.users()
+            .messages()
+            .list(userId="me", q='subject:"[REQ]" is:unread', maxResults=10)
+            .execute()
+        )
+    except Exception as exc:
+        print(f"[intake] Failed to list [REQ] emails: {exc}")
+        return []
+
+    found: list[dict[str, Any]] = []
+    for ref in listed.get("messages", []):
+        msg_id = ref.get("id", "")
+        if not msg_id or msg_id in processed_ids:
+            continue
+        msg = service.users().messages().get(userId="me", id=msg_id, format="full").execute()
+        headers = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+        plain_text, html_text, _ = _extract_gmail_parts(service, msg_id, msg.get("payload", {}))
+        body = plain_text
+        if not body and html_text:
+            body = re.sub(r"<[^>]+>", " ", html_text)
+            body = re.sub(r"\s+", " ", body).strip()
+        found.append(
+            {
+                "message_id": msg_id,
+                "thread_id": msg.get("threadId", ""),
+                "from_header": headers.get("from", ""),
+                "subject": headers.get("subject", ""),
+                "body": _strip_quoted_reply(body),
+            }
+        )
+    return found

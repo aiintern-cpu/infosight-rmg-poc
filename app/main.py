@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import html
+import json
 import os
 import secrets
 from contextlib import asynccontextmanager, suppress
@@ -25,7 +26,15 @@ from app.agent import (  # noqa: E402
     generate_autonomous_reply,
     is_gemini_configured,
     parse_and_score_cv,
+    parse_candidate_slot,
     run_intake_pipeline,
+)
+from app.autonomy import (  # noqa: E402
+    build_rmg_digest,
+    classify_approval_lane,
+    run_followup_cycle,
+    send_rmg_digest,
+    should_send_scheduled_digest,
 )
 from app.db import (  # noqa: E402
     BASE_DIR,
@@ -33,6 +42,7 @@ from app.db import (  # noqa: E402
     bump_requirement_step,
     find_or_create_candidate,
     get_active_gmail_threads,
+    get_bool_flag,
     get_candidate_by_hash,
     get_dashboard_counts,
     get_db_mode,
@@ -45,6 +55,7 @@ from app.db import (  # noqa: E402
     insert_requirement,
     is_auto_reply_enabled,
     is_kill_switch_enabled,
+    is_opted_out,
     list_all_resumes,
     list_audit_logs,
     list_conversation_turns,
@@ -54,6 +65,7 @@ from app.db import (  # noqa: E402
     mark_message_processed,
     next_req_id,
     set_auto_reply_enabled,
+    set_bool_flag,
     set_drive_sync_status,
     set_system_flag,
     update_requirement,
@@ -62,18 +74,22 @@ from app.db import (  # noqa: E402
     utc_now,
 )
 from app.mcp_tools import (  # noqa: E402
+    book_screening_call,
     check_guardrails,
     compute_sha256,
     copy_cv_to_shortlist,
     ensure_local_library_seeded,
     extract_text_from_bytes,
+    fetch_req_intake_emails,
     fetch_thread_replies,
+    get_free_calendar_slots,
     get_local_drive_root,
     is_live_drive_configured,
     is_live_gmail_configured,
     list_and_download_cvs,
     provision_req_folders,
     read_candidate_sheet,
+    register_gmail_watch,
     render_email_template,
     send_gmail_message,
     upload_bytes_to_drive,
@@ -111,21 +127,40 @@ async def _gmail_poll_loop() -> None:
             print(f"[poller] Gmail poll error: {exc}")
 
 
+async def _autonomy_scheduler_loop() -> None:
+    """Periodically run follow-up/OOO checks and 09:00 / 18:00 IST RMG Digest."""
+    tick = 0
+    while True:
+        await asyncio.sleep(60)
+        tick += 1
+        try:
+            if should_send_scheduled_digest():
+                await asyncio.to_thread(send_rmg_digest, None, "RMG Digest Scheduler")
+            interval_mins = max(1, int(os.getenv("FOLLOWUP_SCHEDULER_INTERVAL_MINUTES", "15")))
+            if tick % interval_mins == 0:
+                await asyncio.to_thread(run_followup_cycle, "Follow-Up Scheduler")
+        except Exception as exc:
+            print(f"[autonomy] Scheduler tick error: {exc}")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     if not is_live_drive_configured():
         ensure_local_library_seeded()
     poll_task = None
+    autonomy_task = None
     if _get_poll_interval() > 0:
         poll_task = asyncio.create_task(_gmail_poll_loop())
+        autonomy_task = asyncio.create_task(_autonomy_scheduler_loop())
     try:
         yield
     finally:
-        if poll_task:
-            poll_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await poll_task
+        for t in (poll_task, autonomy_task):
+            if t:
+                t.cancel()
+                with suppress(asyncio.CancelledError):
+                    await t
 
 
 app = FastAPI(
@@ -150,7 +185,8 @@ app.add_middleware(
 async def demo_basic_auth_middleware(request: Request, call_next):
     """Protect public deployments when DEMO_PASS is set (leaves localhost open when blank)."""
     demo_pass = os.getenv("DEMO_PASS", "")
-    if not demo_pass or request.url.path == "/healthz" or request.method == "OPTIONS":
+    exempt_paths = {"/healthz", "/api/webhooks/gmail-pubsub"}
+    if not demo_pass or request.url.path in exempt_paths or request.method == "OPTIONS":
         return await call_next(request)
 
     demo_user = os.getenv("DEMO_USER", "infosight")
@@ -189,6 +225,44 @@ app.mount(
 class CreateReqBody(BaseModel):
     raw_jd: str = Field(min_length=10, description="Raw Job Description text")
     target_count: int = Field(default=5, ge=1, le=50)
+    is_urgent: bool = False
+    actor: str = "RMG Lead"
+
+
+class UrgentBody(BaseModel):
+    is_urgent: bool
+    actor: str = "RMG Lead"
+
+
+class AutonomySettingsBody(BaseModel):
+    auto_reply_enabled: bool | None = None
+    auto_approve_enabled: bool | None = None
+    followup_scheduler_enabled: bool | None = None
+    auto_calendar_booking_enabled: bool | None = None
+    digest_enabled: bool | None = None
+    auto_relax_notice_enabled: bool | None = None
+    actor: str = "RMG Lead"
+
+
+class BookCalendarBody(BaseModel):
+    shortlist_id: int | None = None
+    email: str | None = None
+    slot_time: str
+    req_id: str | None = None
+    candidate_name: str = "Candidate"
+    role_title: str = "Screening Call"
+    actor: str = "RMG Lead"
+
+
+class EmailIntakeBody(BaseModel):
+    subject: str
+    body: str
+    sender_email: str | None = None
+    target_count: int = Field(default=10, ge=1, le=50)
+
+
+class DigestSendBody(BaseModel):
+    recipient: str | None = None
     actor: str = "RMG Lead"
 
 
@@ -358,12 +432,40 @@ def create_req(body: CreateReqBody):
     )
 
     shortlist_ids: list[int] = []
+    auto_approved_sent = 0
+    green_cap = int(os.getenv("AUTO_APPROVE_DAILY_CAP", "10"))
+    auto_approve_on = get_bool_flag("auto_approve_enabled", False) and not is_kill_switch_enabled()
+    auto_relax_on = get_bool_flag("auto_relax_notice_enabled", True)
+
+    # Tier-2 proactive relaxation: if short of target_count, flag notice relaxation metadata
+    relaxed_notice = None
+    if auto_relax_on and gap_count > 0:
+        orig_ceiling = int(jd["notice_ceiling_days"])
+        relaxed_notice = orig_ceiling + 15
+        for entry in scored:
+            p = entry["parsed"]
+            nd = int(p.get("notice_days") or 0)
+            if orig_ceiling < nd <= relaxed_notice:
+                p.setdefault("risk_flags", []).append(
+                    f"Tier-2 relaxed notice window ({orig_ceiling}d -> {relaxed_notice}d)"
+                )
+
     for entry in scored:
         file_info = entry["file"]
         parsed = entry["parsed"]
         tier = entry["tier"]
         cv_hash = file_info["cv_hash"]
         email_norm = str(parsed.get("email", "unknown@example.com")).strip().lower()
+
+        lane_info = classify_approval_lane(
+            match_score=int(parsed["match_score"]),
+            risk_flags=parsed.get("risk_flags", []),
+            email_norm=email_norm,
+            opted_out=is_opted_out(email_norm),
+            auto_approved_today=auto_approved_sent,
+            daily_cap=green_cap,
+        )
+        lane = lane_info["lane"]
 
         candidate_id = find_or_create_candidate(
             cv_hash=cv_hash,
@@ -390,9 +492,14 @@ def create_req(body: CreateReqBody):
                 "cv_hash": cv_hash,
                 "source_filename": file_info["filename"],
                 "tier": tier,
+                "approval_lane": lane,
                 "parsed": parsed,
             },
         )
+
+        review_status = "PENDING_APPROVAL"
+        if auto_approve_on and lane == "GREEN":
+            review_status = "APPROVED"
 
         sid = upsert_shortlist(
             {
@@ -404,12 +511,72 @@ def create_req(body: CreateReqBody):
                 "evidence_notes": parsed["evidence_notes"],
                 "risk_flags": parsed["risk_flags"],
                 "tier": tier,
-                "review_status": "PENDING_APPROVAL",
+                "review_status": review_status,
                 "drive_cv_url": copied_cv["url"],
                 "updated_at": now,
             }
         )
+        update_shortlist(
+            sid,
+            {
+                "approval_lane": lane,
+                "needs_human": lane == "RED",
+            },
+        )
+        if review_status == "APPROVED":
+            try:
+                draft = render_email_template("initial", parsed["name"], req_row)
+                receipt = send_gmail_message(
+                    to_email=email_norm,
+                    subject=draft["subject"],
+                    body=draft["body"],
+                )
+                mark_message_processed(receipt["message_id"], receipt["thread_id"], direction="outbound")
+                upload_json_to_drive(
+                    folders["logs_folder_id"],
+                    f"{candidate_id}_touch1_{receipt['message_id']}.json",
+                    {
+                        "req_id": req_id,
+                        "candidate_id": candidate_id,
+                        "template_key": "initial",
+                        "auto_approved_lane": "GREEN",
+                        "receipt": receipt,
+                    },
+                )
+                update_shortlist(
+                    sid,
+                    {
+                        "review_status": "INITIAL_SENT",
+                        "touch_count": 1,
+                        "last_thread_id": receipt["thread_id"],
+                        "updated_at": utc_now(),
+                    },
+                )
+                log_conversation_turn(
+                    shortlist_id=sid,
+                    req_id=req_id,
+                    candidate_id=candidate_id,
+                    direction="outbound",
+                    sender="Infosight Green-Lane Auto-Approve",
+                    body=draft["body"],
+                    auto_generated=True,
+                )
+                log_audit(
+                    actor="Green-Lane Auto-Approve",
+                    action="GREEN_LANE_AUTO_SENT",
+                    details=f"Auto-approved & sent initial outreach to {email_norm} (score={parsed['match_score']}%).",
+                    req_id=req_id,
+                )
+                auto_approved_sent += 1
+            except Exception as exc:
+                print(f"[autonomy] Green-lane auto-send failed for {email_norm}: {exc}")
         shortlist_ids.append(sid)
+
+    if body.is_urgent:
+        try:
+            update_requirement(req_id, {"is_urgent": True})
+        except Exception:
+            pass
 
     log_audit(
         actor=body.actor,
@@ -417,7 +584,9 @@ def create_req(body: CreateReqBody):
         details=(
             f"Provisioned Drive folders ({folders['mode']}). "
             f"Matched {len(shortlist_ids)}/{body.target_count} CVs; "
-            f"duplicates skipped via cv_hash: {duplicates_skipped}; status={status}."
+            f"duplicates skipped via cv_hash: {duplicates_skipped}; "
+            f"green_auto_sent={auto_approved_sent}; status={status}."
+            + (f" Auto-relaxed notice check to {relaxed_notice}d." if relaxed_notice else "")
         ),
         req_id=req_id,
     )
@@ -429,6 +598,8 @@ def create_req(body: CreateReqBody):
         "matched_count": len(shortlist_ids),
         "duplicates_skipped": duplicates_skipped,
         "gap_count": gap_count,
+        "auto_approved_sent": auto_approved_sent,
+        "relaxed_notice_ceiling": relaxed_notice,
     }
 
 
@@ -818,14 +989,72 @@ def _handle_inbound_reply(
     max_turns = _get_max_ai_reply_turns()
     needs_human = False
     followup_after = None
+    meeting_link = None
+    meeting_time = None
     auto_reply_result = None
+    booked_call = None
 
     if bucket == "Rate/Notice Question":
         needs_human = True
     elif bucket == "Out of Office":
         gen = generate_autonomous_reply(bucket, {}, item["name"], email_body)
         followup_after = gen.get("followup_after")
-    elif is_auto_reply_enabled() and not is_kill_switch_enabled():
+    elif (
+        bucket == "Interested"
+        and get_bool_flag("auto_calendar_booking_enabled", False)
+        and not is_kill_switch_enabled()
+    ):
+        parsed_slot = parse_candidate_slot(email_body)
+        if parsed_slot:
+            booked_call = book_screening_call(
+                email=item["email_norm"],
+                slot_time=parsed_slot["iso_start"],
+                req_id=req_id,
+                candidate_name=item["name"],
+                role_title=item.get("role_title", "Screening Call"),
+            )
+            meeting_link = booked_call["meeting_link"]
+            meeting_time = booked_call["label"]
+            new_status = "INTERVIEW_SCHEDULED"
+            confirm_body = (
+                f"Hi {item['name'].split()[0]},\n\n"
+                f"Booked! Your 20-minute screening call for {item.get('role_title', 'the role')} ({req_id}) "
+                f"is confirmed for {meeting_time}.\n"
+                f"Google Meet link: {meeting_link}\n\n"
+                "Looking forward to speaking with you!\n\n"
+                "Best regards,\nInfosight RMG & Recruiting Agent"
+            )
+            cal_receipt = send_gmail_message(
+                to_email=item["email_norm"],
+                subject=f"Confirmed: Screening Call — {item.get('role_title', 'Role')} ({req_id})",
+                body=confirm_body,
+                thread_id=item.get("last_thread_id"),
+            )
+            mark_message_processed(cal_receipt["message_id"], cal_receipt["thread_id"], direction="outbound")
+            log_conversation_turn(
+                shortlist_id=item["id"],
+                req_id=req_id,
+                candidate_id=cand_id,
+                direction="outbound",
+                sender="Infosight Calendar Agent (Auto)",
+                body=confirm_body,
+                reply_bucket=bucket,
+                auto_generated=True,
+            )
+            log_audit(
+                actor="Calendar Agent (Auto)",
+                action="INTERVIEW_SCHEDULED",
+                details=f"Booked {meeting_time} with {item['email_norm']} ({meeting_link}).",
+                req_id=req_id,
+            )
+            auto_reply_result = {"sent": True, "receipt": cal_receipt, "booked_call": booked_call}
+
+    if (
+        booked_call is None
+        and bucket in {"Interested", "Not Interested", "Unsubscribe/STOP"}
+        and is_auto_reply_enabled()
+        and not is_kill_switch_enabled()
+    ):
         if bucket in {"Interested", "Not Interested"} and ai_turns >= max_turns:
             needs_human = True
             log_audit(
@@ -837,7 +1066,7 @@ def _handle_inbound_reply(
                 ),
                 req_id=req_id,
             )
-        elif bucket in {"Interested", "Not Interested", "Unsubscribe/STOP"}:
+        else:
             req_facts = {
                 "req_id": req_id,
                 "role_title": item.get("role_title", "the role"),
@@ -888,18 +1117,19 @@ def _handle_inbound_reply(
                     req_id=req_id,
                 )
 
-    update_shortlist(
-        item["id"],
-        {
-            "review_status": new_status,
-            "last_reply_bucket": bucket,
-            "last_reply_text": email_body,
-            "ai_reply_count": ai_turns,
-            "needs_human": needs_human,
-            "followup_after": followup_after,
-            "updated_at": utc_now(),
-        },
-    )
+    update_fields: dict = {
+        "review_status": new_status,
+        "last_reply_bucket": bucket,
+        "last_reply_text": email_body,
+        "ai_reply_count": ai_turns,
+        "needs_human": needs_human,
+        "followup_after": followup_after,
+        "updated_at": utc_now(),
+    }
+    if meeting_link:
+        update_fields["meeting_link"] = meeting_link
+        update_fields["meeting_time"] = meeting_time
+    update_shortlist(item["id"], update_fields)
     bump_requirement_step(req_id, 5, status="REPLIES_ACTIVE")
 
     att_note = f" Saved {len(saved_attachments)} attachment(s) to 01_CVs/." if saved_attachments else ""
@@ -932,6 +1162,8 @@ def _handle_inbound_reply(
         "saved_attachments": saved_attachments,
         "needs_human": needs_human,
         "followup_after": followup_after,
+        "meeting_link": meeting_link,
+        "meeting_time": meeting_time,
         "ai_reply_count": ai_turns,
         "auto_reply": auto_reply_result,
     }
@@ -1012,6 +1244,204 @@ def toggle_kill_switch(body: KillSwitchBody):
 @app.get("/api/audit")
 def get_audit(req_id: str | None = None, limit: int = 50):
     return {"logs": list_audit_logs(req_id=req_id, limit=limit)}
+
+
+# --- Phase 3 Autonomy Controls, Calendar, Digest, Pub/Sub & Email-to-Intake ---
+
+
+def _current_autonomy_settings() -> dict:
+    return {
+        "auto_reply_enabled": is_auto_reply_enabled(),
+        "auto_approve_enabled": get_bool_flag("auto_approve_enabled", False),
+        "followup_scheduler_enabled": get_bool_flag("followup_scheduler_enabled", False),
+        "auto_calendar_booking_enabled": get_bool_flag("auto_calendar_booking_enabled", False),
+        "digest_enabled": get_bool_flag("digest_enabled", False),
+        "auto_relax_notice_enabled": get_bool_flag("auto_relax_notice_enabled", True),
+        "max_ai_reply_turns": _get_max_ai_reply_turns(),
+        "auto_approve_daily_cap": int(os.getenv("AUTO_APPROVE_DAILY_CAP", "10")),
+        "green_lane_score_threshold": int(os.getenv("GREEN_LANE_SCORE_THRESHOLD", "88")),
+        "followup_cooldown_days": float(os.getenv("FOLLOWUP_COOLDOWN_DAYS", "3")),
+    }
+
+
+@app.get("/api/autonomy/settings")
+def get_autonomy_settings():
+    return _current_autonomy_settings()
+
+
+@app.post("/api/autonomy/settings")
+def update_autonomy_settings(body: AutonomySettingsBody):
+    changed: list[str] = []
+    for key in (
+        "auto_reply_enabled",
+        "auto_approve_enabled",
+        "followup_scheduler_enabled",
+        "auto_calendar_booking_enabled",
+        "digest_enabled",
+        "auto_relax_notice_enabled",
+    ):
+        val = getattr(body, key)
+        if val is not None:
+            set_bool_flag(key, val)
+            changed.append(f"{key}={val}")
+    if changed:
+        log_audit(
+            actor=body.actor,
+            action="AUTONOMY_SETTINGS_UPDATED",
+            details=", ".join(changed),
+        )
+    return _current_autonomy_settings()
+
+
+@app.post("/api/reqs/{req_id}/urgent")
+def toggle_req_urgent(req_id: str, body: UrgentBody):
+    req = get_requirement(req_id)
+    if not req:
+        raise HTTPException(status_code=404, detail=f"Requirement {req_id} not found.")
+    update_requirement(req_id, {"is_urgent": body.is_urgent})
+    log_audit(
+        actor=body.actor,
+        action="REQ_URGENT_UPDATED",
+        details=f"Marked {req_id} urgent={body.is_urgent} (unlocks 3rd follow-up when true).",
+        req_id=req_id,
+    )
+    return {"req_id": req_id, "is_urgent": body.is_urgent}
+
+
+@app.post("/api/autonomy/run-followups")
+def trigger_followups(ignore_quiet_hours: bool = Query(default=False)):
+    return run_followup_cycle(actor="Manual Follow-Up Trigger", ignore_quiet_hours=ignore_quiet_hours)
+
+
+@app.get("/api/autonomy/digest")
+def preview_rmg_digest():
+    return build_rmg_digest()
+
+
+@app.post("/api/autonomy/send-digest")
+def trigger_rmg_digest(body: DigestSendBody = DigestSendBody()):
+    return send_rmg_digest(recipient=body.recipient, actor=body.actor)
+
+
+@app.get("/api/calendar/slots")
+def calendar_slots(days_ahead: int = Query(default=3, ge=1, le=14)):
+    return get_free_calendar_slots(days_ahead=days_ahead)
+
+
+@app.post("/api/calendar/book")
+def calendar_book(body: BookCalendarBody):
+    item = _require_shortlist(body.shortlist_id) if body.shortlist_id else None
+    email = body.email or (item["email_norm"] if item else None)
+    req_id = body.req_id or (item["req_id"] if item else "REQ-GENERAL")
+    name = item["name"] if item else body.candidate_name
+    role = item.get("role_title", body.role_title) if item else body.role_title
+    if not email:
+        raise HTTPException(status_code=400, detail="Provide shortlist_id or email.")
+
+    booking = book_screening_call(
+        email=email,
+        slot_time=body.slot_time,
+        req_id=req_id,
+        candidate_name=name,
+        role_title=role,
+    )
+    if item:
+        update_shortlist(
+            item["id"],
+            {
+                "review_status": "INTERVIEW_SCHEDULED",
+                "meeting_link": booking["meeting_link"],
+                "meeting_time": booking["label"],
+                "needs_human": False,
+                "updated_at": utc_now(),
+            },
+        )
+        log_conversation_turn(
+            shortlist_id=item["id"],
+            req_id=req_id,
+            candidate_id=item["candidate_id"],
+            direction="outbound",
+            sender="Infosight Calendar Booking",
+            body=f"Screening call scheduled for {booking['label']} — {booking['meeting_link']}",
+            auto_generated=False,
+        )
+    log_audit(
+        actor=body.actor,
+        action="INTERVIEW_SCHEDULED",
+        details=f"Booked {booking['label']} with {email} ({booking['meeting_link']}).",
+        req_id=req_id,
+    )
+    return booking
+
+
+@app.post("/api/intake/email")
+def email_to_intake(body: EmailIntakeBody):
+    """Create a requirement directly from a forwarded [REQ] JD email."""
+    if "[req]" not in body.subject.lower():
+        raise HTTPException(status_code=400, detail="Email subject must include [REQ].")
+    res = create_req(
+        CreateReqBody(
+            raw_jd=body.body,
+            target_count=body.target_count,
+            actor=f"Email-to-Intake ({body.sender_email or 'unknown'})",
+        )
+    )
+    req_id = res["requirement"]["req_id"]
+    if body.sender_email and not is_kill_switch_enabled():
+        reply_text = (
+            f"Hi,\n\nCreated {req_id} ({res['requirement']['role_title']}) from your email!\n"
+            f"Matched: {res['matched_count']}/{body.target_count} (duplicates skipped: {res['duplicates_skipped']}).\n"
+            f"Drive folder: {res['folders']['req_folder_url']}\n\n"
+            "Best regards,\nInfosight RMG & Recruiting Agent"
+        )
+        send_gmail_message(
+            to_email=body.sender_email,
+            subject=f"Re: {body.subject} — Created {req_id}",
+            body=reply_text,
+        )
+    return res
+
+
+@app.post("/api/gmail/watch")
+def setup_gmail_watch(topic_name: str | None = Query(default=None)):
+    try:
+        return register_gmail_watch(topic_name=topic_name)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/webhooks/gmail-pubsub")
+async def gmail_pubsub_webhook(request: Request, token: str | None = Query(default=None)):
+    """Real-time Gmail Pub/Sub push webhook replacing 120s polling when configured."""
+    expected = os.getenv("PUBSUB_WEBHOOK_TOKEN", "").strip()
+    if expected and token != expected:
+        raise HTTPException(status_code=403, detail="Invalid Pub/Sub webhook token.")
+
+    raw = await request.json()
+    msg_data = (raw.get("message") or {}).get("data", "")
+    decoded = {}
+    if msg_data:
+        try:
+            decoded = json.loads(base64.b64decode(msg_data + "==").decode("utf-8"))
+        except Exception:
+            decoded = {}
+
+    poll_res = await asyncio.to_thread(poll_gmail_replies_sync, "Gmail Pub/Sub Webhook")
+    # Also check unread [REQ] email-to-intake messages
+    intake_created = []
+    if is_live_gmail_configured():
+        processed = get_processed_message_ids()
+        for em in fetch_req_intake_emails(processed):
+            try:
+                created = create_req(
+                    CreateReqBody(raw_jd=em["body"], target_count=10, actor=f"Email-to-Intake ({em['from_header']})")
+                )
+                mark_message_processed(em["message_id"], em["thread_id"], direction="inbound_req")
+                intake_created.append(created["requirement"]["req_id"])
+            except Exception as exc:
+                print(f"[intake] Failed to create REQ from email {em['message_id']}: {exc}")
+
+    return {"ok": True, "pubsub": decoded, "poll": poll_res, "intake_created": intake_created}
 
 
 @app.get("/api/system/auto-reply")

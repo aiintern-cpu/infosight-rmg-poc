@@ -46,3 +46,15 @@ followup_2:
 
     Best regards,
     Infosight RMG & Recruiting Agent
+
+followup_3:
+  subject: "Priority closing note: {role_title} ({req_id})"
+  body: |
+    Hi {candidate_first_name},
+
+    This role ({role_title}, {req_id}) has been marked urgent by our RMG team and we are finalizing interviews this week.
+
+    If you are interested in discussing it, just reply with your availability for a quick 20-minute call. Reply STOP to opt out.
+
+    Best regards,
+    Infosight RMG & Recruiting Agent
